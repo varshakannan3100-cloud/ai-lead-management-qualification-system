@@ -9,6 +9,7 @@ from fastapi import Depends, FastAPI
 
 from app.api import api_router
 from app.core.config import Settings, get_settings
+from app.db.session import dispose_engine
 from app.schemas.system import HealthResponse, RootResponse
 
 logger = logging.getLogger("app.main")
@@ -27,6 +28,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         settings.DEBUG,
     )
     yield
+    dispose_engine()
     logger.info("Shutting down %s", settings.APP_NAME)
 
 

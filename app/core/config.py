@@ -3,8 +3,23 @@
 from functools import lru_cache
 from typing import Literal
 
-from pydantic import Field, ValidationError
+from pydantic import Field, ValidationError, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+def _validate_postgres_url(value: str | None, field_name: str) -> str | None:
+    """Validate optional PostgreSQL URL format without exposing credentials on error."""
+    if value is None:
+        return None
+    stripped = value.strip()
+    if stripped == "":
+        return None
+    allowed_prefixes = ("postgresql+psycopg://", "postgresql://")
+    if not stripped.startswith(allowed_prefixes):
+        raise ValueError(
+            f"{field_name} must use a PostgreSQL scheme (postgresql+psycopg:// or postgresql://)."
+        )
+    return stripped
 
 
 class Settings(BaseSettings):
@@ -41,9 +56,43 @@ class Settings(BaseSettings):
         min_length=1,
         description="Base URL prefix reserved for versioned API routers.",
     )
+
+    # Database configuration (repr=False keeps credentials out of object repr/logs)
     DATABASE_URL: str | None = Field(
         default=None,
-        description="Optional PostgreSQL connection string (unused until Step 4).",
+        repr=False,
+        description="PostgreSQL connection string for the active environment.",
+    )
+    TEST_DATABASE_URL: str | None = Field(
+        default=None,
+        repr=False,
+        description="Isolated PostgreSQL connection string used by automated tests.",
+    )
+    DB_POOL_SIZE: int = Field(
+        default=5,
+        ge=1,
+        le=50,
+        description="Number of persistent connections maintained in the SQLAlchemy pool.",
+    )
+    DB_MAX_OVERFLOW: int = Field(
+        default=10,
+        ge=0,
+        le=100,
+        description="Maximum burst connections allowed above DB_POOL_SIZE.",
+    )
+    DB_POOL_TIMEOUT: int = Field(
+        default=30,
+        ge=1,
+        le=300,
+        description="Seconds to wait for an available connection from the pool.",
+    )
+    DB_POOL_PRE_PING: bool = Field(
+        default=True,
+        description="Verify pooled connections before checkout to recover after DB restarts.",
+    )
+    DB_ECHO: bool = Field(
+        default=False,
+        description="Log SQL statements (keep False outside low-level SQL debugging).",
     )
 
     model_config = SettingsConfigDict(
@@ -52,6 +101,26 @@ class Settings(BaseSettings):
         case_sensitive=False,
         extra="ignore",
     )
+
+    @field_validator("DATABASE_URL")
+    @classmethod
+    def validate_database_url(cls, value: str | None) -> str | None:
+        """Ensure DATABASE_URL uses a valid PostgreSQL scheme when set."""
+        return _validate_postgres_url(value, "DATABASE_URL")
+
+    @field_validator("TEST_DATABASE_URL")
+    @classmethod
+    def validate_test_database_url(cls, value: str | None) -> str | None:
+        """Ensure TEST_DATABASE_URL uses a valid PostgreSQL scheme when set."""
+        return _validate_postgres_url(value, "TEST_DATABASE_URL")
+
+    def require_database_url(self) -> str:
+        """Return DATABASE_URL or raise a clear error when missing."""
+        if not self.DATABASE_URL:
+            raise RuntimeError(
+                "DATABASE_URL is not configured. Set DATABASE_URL in your environment or .env file."
+            )
+        return self.DATABASE_URL
 
 
 @lru_cache(maxsize=1)

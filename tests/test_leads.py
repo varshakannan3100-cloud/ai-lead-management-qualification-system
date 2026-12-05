@@ -1,12 +1,19 @@
-"""Tests for Step 3 Lead Submission API (`POST /api/v1/leads`)."""
+"""Tests for Step 3/4 Lead Submission API (`POST /api/v1/leads`) backed by PostgreSQL."""
 
 from datetime import datetime, timezone
 import json
 import unittest
 from uuid import UUID
 
+from alembic import command
+from alembic.config import Config
 import anyio
+from sqlalchemy import text
+from sqlalchemy.orm import sessionmaker
 
+from app.core.config import get_settings
+from app.db.models.lead import Lead
+from app.db.session import create_db_engine, get_db
 from app.main import app
 
 
@@ -73,9 +80,53 @@ def _post_lead(payload: dict) -> tuple[int, dict]:
 
 
 class TestLeadSubmissionAPI(unittest.TestCase):
-    """Verify lead validation, response schema, status codes, and OpenAPI docs."""
+    """Verify lead validation, PostgreSQL persistence, response schema, and OpenAPI docs."""
 
-    def test_submit_lead_success_full_payload_and_trimming(self) -> None:
+    @classmethod
+    def setUpClass(cls) -> None:
+        settings = get_settings()
+        if not settings.TEST_DATABASE_URL:
+            raise RuntimeError("TEST_DATABASE_URL must be configured for PostgreSQL tests.")
+        if settings.TEST_DATABASE_URL == settings.DATABASE_URL:
+            raise RuntimeError("TEST_DATABASE_URL must be isolated from development DATABASE_URL.")
+
+        alembic_cfg = Config("alembic.ini")
+        alembic_cfg.set_main_option(
+            "sqlalchemy.url", settings.TEST_DATABASE_URL.replace("%", "%%")
+        )
+        command.upgrade(alembic_cfg, "head")
+
+        cls.test_engine = create_db_engine(settings.TEST_DATABASE_URL)
+        cls.TestSessionLocal = sessionmaker(
+            bind=cls.test_engine,
+            autocommit=False,
+            autoflush=False,
+            expire_on_commit=False,
+        )
+
+        def override_get_db():
+            db = cls.TestSessionLocal()
+            try:
+                yield db
+            except Exception:
+                db.rollback()
+                raise
+            finally:
+                db.close()
+
+        app.dependency_overrides[get_db] = override_get_db
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        app.dependency_overrides.clear()
+        cls.test_engine.dispose()
+
+    def setUp(self) -> None:
+        with self.TestSessionLocal() as db:
+            db.execute(text("DELETE FROM leads"))
+            db.commit()
+
+    def test_submit_lead_success_full_payload_and_persists_in_postgres(self) -> None:
         payload = {
             "name": "  Priya Nair  ",
             "email": "  Priya.Nair@AcmeCloud.io  ",
@@ -118,6 +169,16 @@ class TestLeadSubmissionAPI(unittest.TestCase):
         self.assertIsNotNone(created_at.tzinfo)
         self.assertEqual(created_at.utcoffset(), timezone.utc.utcoffset(None))
 
+        # Verify actual row in PostgreSQL test database using a fresh session
+        with self.TestSessionLocal() as db:
+            stored = db.get(Lead, parsed_uuid)
+            self.assertIsNotNone(stored)
+            assert stored is not None
+            self.assertEqual(stored.name, "Priya Nair")
+            self.assertEqual(stored.email, "priya.nair@acmecloud.io")
+            self.assertEqual(stored.status, "new")
+            self.assertIsNotNone(stored.created_at.tzinfo)
+
     def test_submit_lead_required_only_and_unique_uuids(self) -> None:
         payload = {
             "name": "Arjun Mehta",
@@ -136,6 +197,10 @@ class TestLeadSubmissionAPI(unittest.TestCase):
         self.assertIsNone(data_1["budget"])
         self.assertIsNone(data_1["timeline"])
         self.assertEqual(data_1["status"], "new")
+
+        with self.TestSessionLocal() as db:
+            count = db.execute(text("SELECT COUNT(*) FROM leads")).scalar_one()
+            self.assertEqual(count, 2)
 
     def test_missing_required_fields_returns_422(self) -> None:
         status, data = _post_lead({"name": "Incomplete Lead"})

@@ -1,0 +1,7 @@
+"""Database package exposing Base, session dependency, and ORM models."""
+
+from app.db.base import Base
+from app.db.models import Lead
+from app.db.session import dispose_engine, get_db, get_engine, get_session_factory
+
+__all__ = ["Base", "Lead", "dispose_engine", "get_db", "get_engine", "get_session_factory"]
