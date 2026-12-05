@@ -1,0 +1,355 @@
+{
+  "name": "PROJECT 1 - A3 Lead Management Automation Router (Dry-Run)",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "project1-lead-automation",
+        "authentication": "headerAuth",
+        "responseMode": "onReceived",
+        "responseCode": 202,
+        "options": {}
+      },
+      "id": "webhook-trigger",
+      "name": "Webhook Trigger (Authenticated)",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [200, 300],
+      "webhookId": "project1-lead-automation"
+    },
+    {
+      "parameters": {
+        "jsCode": "const raw = $input.first().json;\nconst payload = raw.body || raw;\nconst headers = raw.headers || {};\nconst normalizedHeaders = Object.fromEntries(\n  Object.entries(headers).map(([k, v]) => [String(k).toLowerCase(), v])\n);\nconst rawTs = normalizedHeaders['x-automation-timestamp'];\nif (rawTs !== undefined && rawTs !== null && String(rawTs).trim() !== '') {\n  const ts = Number(rawTs);\n  const nowEpoch = Math.floor(Date.now() / 1000);\n  if (!Number.isInteger(ts) || Math.abs(nowEpoch - ts) > 300) {\n    throw new Error('Stale or invalid X-Automation-Timestamp header');\n  }\n}\nif (!payload.event_id || !payload.workflow_type || !payload.idempotency_key) {\n  throw new Error('Invalid automation payload: missing event_id, workflow_type, or idempotency_key');\n}\nconst staticData = $getWorkflowStaticData('global');\nstaticData.seenKeys = staticData.seenKeys || [];\nif (staticData.seenKeys.includes(payload.idempotency_key)) {\n  return [{ json: { ...payload, duplicate: true } }];\n}\nstaticData.seenKeys.push(payload.idempotency_key);\nif (staticData.seenKeys.length > 500) {\n  staticData.seenKeys = staticData.seenKeys.slice(-500);\n}\nreturn [{ json: { ...payload, duplicate: false } }];"
+      },
+      "id": "validate-and-dedupe",
+      "name": "Validate Payload & Deduplicate",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [440, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "not-duplicate-cond",
+              "leftValue": "={{ $json.duplicate }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "false",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "skip-duplicates",
+      "name": "If Not Duplicate",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [660, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=http://host.docker.internal:8000/api/v1/automation/events/{{$json.event_id}}/authorize",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Automation-Timestamp",
+              "value": "={{Math.floor(Date.now() / 1000).toString()}}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "id": "backend-authorize",
+      "name": "Authorize Execution with FastAPI",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [900, 240]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "authorized-cond",
+              "leftValue": "={{ $json.authorized }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "if-authorized",
+      "name": "If Authorized",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [1120, 240]
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "route-hot",
+                    "leftValue": "={{ $node['Validate Payload & Deduplicate'].json.workflow_type }}",
+                    "rightValue": "hot_lead_workflow",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "HOT"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "route-warm",
+                    "leftValue": "={{ $node['Validate Payload & Deduplicate'].json.workflow_type }}",
+                    "rightValue": "warm_lead_workflow",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "WARM"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "route-cold",
+                    "leftValue": "={{ $node['Validate Payload & Deduplicate'].json.workflow_type }}",
+                    "rightValue": "cold_lead_workflow",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "COLD"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "route-review",
+                    "leftValue": "={{ $node['Validate Payload & Deduplicate'].json.workflow_type }}",
+                    "rightValue": "human_review_workflow",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "HUMAN_REVIEW"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "route-workflow",
+      "name": "Switch Workflow Route",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [1360, 180]
+    },
+    {
+      "parameters": {
+        "jsCode": "const item = $node['Validate Payload & Deduplicate'].json;\nreturn [{ json: {\n  event_id: item.event_id,\n  status: 'succeeded',\n  external_execution_id: $execution.id,\n  dry_run_preview: {\n    dry_run: true,\n    branch: 'HOT',\n    channel: 'internal_sales_alert',\n    subject: `[DRY-RUN] Priority HOT Lead: ${item.company} (${item.score}/100)`,\n    recommended_action: item.recommended_action\n  }\n}}];"
+      },
+      "id": "hot-dry-run",
+      "name": "HOT Dry-Run Sales Alert",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1620, 40]
+    },
+    {
+      "parameters": {
+        "jsCode": "const item = $node['Validate Payload & Deduplicate'].json;\nreturn [{ json: {\n  event_id: item.event_id,\n  status: 'succeeded',\n  external_execution_id: $execution.id,\n  dry_run_preview: {\n    dry_run: true,\n    branch: 'WARM',\n    channel: 'internal_followup_plan',\n    subject: `[DRY-RUN] WARM Lead Follow-Up Plan: ${item.company} (${item.score}/100)`,\n    missing_information: item.missing_information\n  }\n}}];"
+      },
+      "id": "warm-dry-run",
+      "name": "WARM Dry-Run Follow-Up Plan",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1620, 160]
+    },
+    {
+      "parameters": {
+        "jsCode": "const item = $node['Validate Payload & Deduplicate'].json;\nreturn [{ json: {\n  event_id: item.event_id,\n  status: 'succeeded',\n  external_execution_id: $execution.id,\n  dry_run_preview: {\n    dry_run: true,\n    branch: 'COLD',\n    channel: 'internal_crm_log',\n    subject: `[DRY-RUN] COLD Lead Logged: ${item.company} (${item.score}/100)`\n  }\n}}];"
+      },
+      "id": "cold-dry-run",
+      "name": "COLD Dry-Run Record",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1620, 280]
+    },
+    {
+      "parameters": {
+        "jsCode": "const item = $node['Validate Payload & Deduplicate'].json;\nreturn [{ json: {\n  event_id: item.event_id,\n  status: 'succeeded',\n  external_execution_id: $execution.id,\n  dry_run_preview: {\n    dry_run: true,\n    branch: 'HUMAN_REVIEW',\n    channel: 'internal_review_queue',\n    subject: `[DRY-RUN] Human Review Alert: ${item.company} (${item.score}/100)`,\n    customer_outreach_blocked: true\n  }\n}}];"
+      },
+      "id": "review-dry-run",
+      "name": "Human Review Dry-Run Alert",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1620, 400]
+    },
+    {
+      "parameters": {
+        "jsCode": "const item = $node['Validate Payload & Deduplicate'].json;\nconst auth = $node['Authorize Execution with FastAPI'].json;\nreturn [{ json: {\n  event_id: item.event_id,\n  status: 'blocked',\n  external_execution_id: $execution.id,\n  error_code: 'BACKEND_AUTHORIZATION_DENIED',\n  error_message: (auth.block_reasons || ['Blocked by FastAPI authorization']).join('; ')\n}}];"
+      },
+      "id": "blocked-handler",
+      "name": "Build Blocked Callback",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1360, 420]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=http://host.docker.internal:8000/api/v1/automation/events/{{$json.event_id}}/callback",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Automation-Timestamp",
+              "value": "={{Math.floor(Date.now() / 1000).toString()}}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ status: $json.status, external_execution_id: $json.external_execution_id, error_code: $json.error_code || null, error_message: $json.error_message || null, dry_run_preview: $json.dry_run_preview || null }) }}",
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "id": "execution-callback",
+      "name": "Send Callback to FastAPI",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1920, 240]
+    }
+  ],
+  "connections": {
+    "Webhook Trigger (Authenticated)": {
+      "main": [[{ "node": "Validate Payload & Deduplicate", "type": "main", "index": 0 }]]
+    },
+    "Validate Payload & Deduplicate": {
+      "main": [[{ "node": "If Not Duplicate", "type": "main", "index": 0 }]]
+    },
+    "If Not Duplicate": {
+      "main": [[{ "node": "Authorize Execution with FastAPI", "type": "main", "index": 0 }], []]
+    },
+    "Authorize Execution with FastAPI": {
+      "main": [[{ "node": "If Authorized", "type": "main", "index": 0 }]]
+    },
+    "If Authorized": {
+      "main": [
+        [{ "node": "Switch Workflow Route", "type": "main", "index": 0 }],
+        [{ "node": "Build Blocked Callback", "type": "main", "index": 0 }]
+      ]
+    },
+    "Switch Workflow Route": {
+      "main": [
+        [{ "node": "HOT Dry-Run Sales Alert", "type": "main", "index": 0 }],
+        [{ "node": "WARM Dry-Run Follow-Up Plan", "type": "main", "index": 0 }],
+        [{ "node": "COLD Dry-Run Record", "type": "main", "index": 0 }],
+        [{ "node": "Human Review Dry-Run Alert", "type": "main", "index": 0 }]
+      ]
+    },
+    "HOT Dry-Run Sales Alert": {
+      "main": [[{ "node": "Send Callback to FastAPI", "type": "main", "index": 0 }]]
+    },
+    "WARM Dry-Run Follow-Up Plan": {
+      "main": [[{ "node": "Send Callback to FastAPI", "type": "main", "index": 0 }]]
+    },
+    "COLD Dry-Run Record": {
+      "main": [[{ "node": "Send Callback to FastAPI", "type": "main", "index": 0 }]]
+    },
+    "Human Review Dry-Run Alert": {
+      "main": [[{ "node": "Send Callback to FastAPI", "type": "main", "index": 0 }]]
+    },
+    "Build Blocked Callback": {
+      "main": [[{ "node": "Send Callback to FastAPI", "type": "main", "index": 0 }]]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "pinData": {},
+  "tags": ["project-1", "dry-run"]
+}

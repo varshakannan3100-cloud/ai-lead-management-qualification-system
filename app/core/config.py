@@ -1,10 +1,24 @@
 """Typed application configuration powered by Pydantic Settings."""
 
 from functools import lru_cache
+import os
+from pathlib import Path
 from typing import Literal
 
 from pydantic import Field, ValidationError, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+_EXTERNAL_DEFAULT_ENV = Path.home() / ".config" / "a3-lead-management" / ".env"
+
+
+def resolve_env_file_path() -> str:
+    """Resolve `.env` location, preferring non-OneDrive paths when configured/present."""
+    explicit = os.environ.get("APP_ENV_FILE")
+    if explicit:
+        return explicit
+    if _EXTERNAL_DEFAULT_ENV.is_file():
+        return str(_EXTERNAL_DEFAULT_ENV)
+    return ".env"
 
 
 def _validate_postgres_url(value: str | None, field_name: str) -> str | None:
@@ -22,8 +36,20 @@ def _validate_postgres_url(value: str | None, field_name: str) -> str | None:
     return stripped
 
 
+def _validate_http_url(value: str | None, field_name: str) -> str | None:
+    """Validate optional HTTP/HTTPS URL and strip trailing slash."""
+    if value is None:
+        return None
+    stripped = value.strip().rstrip("/")
+    if stripped == "":
+        return None
+    if not stripped.startswith(("http://", "https://")):
+        raise ValueError(f"{field_name} must start with http:// or https://.")
+    return stripped
+
+
 class Settings(BaseSettings):
-    """Application settings loaded from environment variables and optional `.env` file."""
+    """Application settings loaded from environment variables and `.env`."""
 
     APP_NAME: str = Field(
         default="AI Lead Management System",
@@ -132,6 +158,60 @@ class Settings(BaseSettings):
         description="Context window size (tokens) to bound memory usage.",
     )
 
+    # n8n automation & webhook integration settings (Step 8)
+    N8N_WEBHOOK_URL: str | None = Field(
+        default=None,
+        description="Target n8n webhook URL for outbound lead automation events.",
+    )
+    N8N_WEBHOOK_SECRET: str | None = Field(
+        default=None,
+        repr=False,
+        description="Authentication secret for outbound n8n webhook requests.",
+    )
+    N8N_CALLBACK_SECRET: str | None = Field(
+        default=None,
+        repr=False,
+        description="Shared secret authenticating inbound n8n authorize/callback requests.",
+    )
+    N8N_CONNECT_TIMEOUT_SECONDS: float = Field(
+        default=5.0,
+        ge=0.5,
+        le=30.0,
+        description="TCP connection timeout in seconds for n8n webhook requests.",
+    )
+    N8N_READ_TIMEOUT_SECONDS: float = Field(
+        default=15.0,
+        ge=1.0,
+        le=120.0,
+        description="HTTP read timeout in seconds for n8n webhook responses.",
+    )
+    N8N_MAX_RETRY_ATTEMPTS: int = Field(
+        default=3,
+        ge=1,
+        le=10,
+        description="Maximum bounded dispatch attempts per automation event.",
+    )
+    N8N_RETRY_BASE_DELAY_SECONDS: int = Field(
+        default=30,
+        ge=1,
+        le=3600,
+        description="Base delay in seconds for exponential retry backoff.",
+    )
+    N8N_DRY_RUN_MODE: bool = Field(
+        default=True,
+        description="Keep all notifications in dry-run simulation mode (no external outreach).",
+    )
+    AUTOMATION_REPLAY_WINDOW_SECONDS: int = Field(
+        default=300,
+        ge=30,
+        le=3600,
+        description="Maximum allowed timestamp age (seconds) on authenticated callbacks.",
+    )
+    EXTERNAL_CONTACT_ALLOWED_RECIPIENTS: str = Field(
+        default="",
+        description="Comma-separated allowlist for future test recipient verification.",
+    )
+
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",
@@ -155,10 +235,16 @@ class Settings(BaseSettings):
     @classmethod
     def validate_ollama_base_url(cls, value: str) -> str:
         """Ensure OLLAMA_BASE_URL uses http/https and strip trailing slash."""
-        stripped = value.strip().rstrip("/")
-        if not stripped.startswith(("http://", "https://")):
-            raise ValueError("OLLAMA_BASE_URL must start with http:// or https://.")
-        return stripped
+        validated = _validate_http_url(value, "OLLAMA_BASE_URL")
+        if not validated:
+            raise ValueError("OLLAMA_BASE_URL cannot be empty.")
+        return validated
+
+    @field_validator("N8N_WEBHOOK_URL")
+    @classmethod
+    def validate_n8n_webhook_url(cls, value: str | None) -> str | None:
+        """Ensure N8N_WEBHOOK_URL uses http/https when configured."""
+        return _validate_http_url(value, "N8N_WEBHOOK_URL")
 
     def require_database_url(self) -> str:
         """Return DATABASE_URL or raise a clear error when missing."""
@@ -172,8 +258,9 @@ class Settings(BaseSettings):
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:
     """Return a cached Settings instance or raise a readable configuration error."""
+    env_file = resolve_env_file_path()
     try:
-        return Settings()
+        return Settings(_env_file=env_file)
     except ValidationError as exc:
         # Format field names and messages without echoing raw input values (protects secrets).
         details = "; ".join(

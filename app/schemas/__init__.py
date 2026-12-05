@@ -1,5 +1,17 @@
 """Pydantic schemas for API requests, responses, and structured data contracts."""
 
+from app.schemas.automation import (
+    AutomationAuthorizationResponse,
+    AutomationCallbackRequest,
+    AutomationEventResponse,
+    AutomationEventStatus,
+    AutomationEventType,
+    AutomationTriggerRequest,
+    AutomationWorkflowType,
+    ContactAuthorizationStatus,
+    DispatchPendingResponse,
+    LeadAutomationHistoryResponse,
+)
 from app.schemas.lead import (
     LeadCreate,
     LeadResponse,
@@ -26,11 +38,21 @@ from app.schemas.scoring import (
 from app.schemas.system import HealthResponse, RootResponse
 
 __all__ = [
+    "AutomationAuthorizationResponse",
+    "AutomationCallbackRequest",
+    "AutomationEventResponse",
+    "AutomationEventStatus",
+    "AutomationEventType",
+    "AutomationTriggerRequest",
+    "AutomationWorkflowType",
     "BudgetClarity",
     "BuyingIntent",
+    "ContactAuthorizationStatus",
+    "DispatchPendingResponse",
     "HealthResponse",
     "LeadAIAnalysis",
     "LeadAnalysisResponse",
+    "LeadAutomationHistoryResponse",
     "LeadClassification",
     "LeadCreate",
     "LeadResponse",
