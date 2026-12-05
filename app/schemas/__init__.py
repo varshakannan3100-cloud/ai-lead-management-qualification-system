@@ -18,6 +18,11 @@ from app.schemas.qualification import (
     UrgencyLevel,
     VerifiedLeadFacts,
 )
+from app.schemas.scoring import (
+    LeadClassification,
+    LeadScoreResponse,
+    ScoreBreakdown,
+)
 from app.schemas.system import HealthResponse, RootResponse
 
 __all__ = [
@@ -26,14 +31,17 @@ __all__ = [
     "HealthResponse",
     "LeadAIAnalysis",
     "LeadAnalysisResponse",
+    "LeadClassification",
     "LeadCreate",
     "LeadResponse",
+    "LeadScoreResponse",
     "LeadSortBy",
     "LeadStatus",
     "LeadUpdate",
     "PaginatedLeadsResponse",
     "RequirementsClarity",
     "RootResponse",
+    "ScoreBreakdown",
     "SortOrder",
     "UrgencyLevel",
     "VerifiedLeadFacts",

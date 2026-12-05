@@ -21,6 +21,7 @@ from app.schemas.lead import (
     SortOrder,
 )
 from app.schemas.qualification import LeadAnalysisResponse
+from app.schemas.scoring import LeadScoreResponse
 from app.services.lead_service import (
     create_lead,
     get_lead_by_id,
@@ -36,6 +37,11 @@ from app.services.ollama_client import (
     get_ollama_client,
 )
 from app.services.qualification_service import get_latest_lead_analysis, qualify_lead
+from app.services.scoring_service import (
+    ScoringPrerequisiteError,
+    get_latest_lead_score,
+    score_lead,
+)
 
 logger = logging.getLogger("app.api.v1.leads")
 
@@ -310,3 +316,74 @@ def get_lead_analysis_endpoint(
         )
 
     return analysis
+
+
+@router.post(
+    "/{lead_id}/score",
+    response_model=LeadScoreResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Calculate and persist deterministic lead qualification score",
+    description=(
+        "Validate that a current, hardened AI analysis exists for the lead, "
+        "compute a deterministic 0-100 score, HOT/WARM/COLD tier, breakdown, and "
+        "automation eligibility using Python business rules, and persist a new "
+        "historical record in `lead_scores`. Never triggers LLM inference."
+    ),
+)
+def score_lead_endpoint(
+    lead_id: UUID,
+    db: Annotated[Session, Depends(get_db)],
+) -> LeadScoreResponse:
+    """Compute and persist a deterministic qualification score for a lead."""
+    try:
+        result = score_lead(db=db, lead_id=lead_id)
+    except ScoringPrerequisiteError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+    except SQLAlchemyError as exc:
+        raise _db_server_error("persist lead score", exc) from exc
+
+    if result is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Lead not found.",
+        )
+
+    return result
+
+
+@router.get(
+    "/{lead_id}/score",
+    response_model=LeadScoreResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Retrieve the latest persisted lead qualification score",
+    description=(
+        "Fetch the latest persisted deterministic score with its full breakdown, "
+        "live staleness check (`is_stale`), and live automation eligibility. Never "
+        "triggers LLM inference or silently recalculates a score."
+    ),
+)
+def get_lead_score_endpoint(
+    lead_id: UUID,
+    db: Annotated[Session, Depends(get_db)],
+) -> LeadScoreResponse:
+    """Return the latest persisted lead qualification score."""
+    try:
+        lead_exists, score_result = get_latest_lead_score(db=db, lead_id=lead_id)
+    except SQLAlchemyError as exc:
+        raise _db_server_error("retrieve lead score", exc) from exc
+
+    if not lead_exists:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Lead not found.",
+        )
+    if score_result is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="No qualification score found for this lead.",
+        )
+
+    return score_result
