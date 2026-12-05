@@ -1,4 +1,4 @@
-"""Lead management endpoints (API v1)."""
+"""Lead management and AI qualification endpoints (API v1)."""
 
 import logging
 import math
@@ -8,9 +8,9 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import AfterValidator
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, sessionmaker
 
-from app.db.session import get_db
+from app.db.session import get_db, get_session_factory
 from app.schemas.lead import (
     LeadCreate,
     LeadResponse,
@@ -20,12 +20,22 @@ from app.schemas.lead import (
     PaginatedLeadsResponse,
     SortOrder,
 )
+from app.schemas.qualification import LeadAnalysisResponse
 from app.services.lead_service import (
     create_lead,
     get_lead_by_id,
     list_leads,
     update_lead,
 )
+from app.services.ollama_client import (
+    OllamaClient,
+    OllamaInvalidResponseError,
+    OllamaModelNotFoundError,
+    OllamaTimeoutError,
+    OllamaUnavailableError,
+    get_ollama_client,
+)
+from app.services.qualification_service import get_latest_lead_analysis, qualify_lead
 
 logger = logging.getLogger("app.api.v1.leads")
 
@@ -214,3 +224,89 @@ def patch_lead(
         )
 
     return LeadResponse.model_validate(lead)
+
+
+@router.post(
+    "/{lead_id}/qualify",
+    response_model=LeadAnalysisResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Analyze a lead with the local Ollama LLM",
+    description=(
+        "Run structured AI qualification analysis on an existing lead using the "
+        "configured local Ollama model, validate output with Pydantic, and persist "
+        "a new historical record in `lead_analyses`. Note: Synchronous LLM inference "
+        "may take several seconds depending on local hardware."
+    ),
+)
+def qualify_lead_endpoint(
+    lead_id: UUID,
+    session_factory: Annotated[sessionmaker[Session], Depends(get_session_factory)],
+    ollama_client: Annotated[OllamaClient, Depends(get_ollama_client)],
+) -> LeadAnalysisResponse:
+    """Run AI analysis on a lead and persist the validated result."""
+    try:
+        result = qualify_lead(
+            lead_id=lead_id,
+            session_factory=session_factory,
+            ollama_client=ollama_client,
+        )
+    except (OllamaUnavailableError, OllamaModelNotFoundError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+        ) from exc
+    except OllamaTimeoutError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+            detail=str(exc),
+        ) from exc
+    except OllamaInvalidResponseError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=str(exc),
+        ) from exc
+    except SQLAlchemyError as exc:
+        raise _db_server_error("persist lead analysis", exc) from exc
+
+    if result is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Lead not found.",
+        )
+
+    return result
+
+
+@router.get(
+    "/{lead_id}/analysis",
+    response_model=LeadAnalysisResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Retrieve the latest persisted AI analysis for a lead",
+    description=(
+        "Fetch the latest successfully persisted AI analysis without triggering "
+        "new LLM inference. Sets `is_stale=true` if the lead's analyzed business "
+        "fields were modified after the analysis snapshot was captured."
+    ),
+)
+def get_lead_analysis_endpoint(
+    lead_id: UUID,
+    db: Annotated[Session, Depends(get_db)],
+) -> LeadAnalysisResponse:
+    """Return the latest persisted AI analysis for a lead."""
+    try:
+        lead_exists, analysis = get_latest_lead_analysis(db=db, lead_id=lead_id)
+    except SQLAlchemyError as exc:
+        raise _db_server_error("retrieve lead analysis", exc) from exc
+
+    if not lead_exists:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Lead not found.",
+        )
+    if analysis is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="No AI analysis found for this lead.",
+        )
+
+    return analysis

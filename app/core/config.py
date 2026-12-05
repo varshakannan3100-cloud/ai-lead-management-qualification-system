@@ -95,6 +95,43 @@ class Settings(BaseSettings):
         description="Log SQL statements (keep False outside low-level SQL debugging).",
     )
 
+    # Local Ollama LLM inference configuration (conservative defaults for ~8GB RAM laptop)
+    OLLAMA_BASE_URL: str = Field(
+        default="http://127.0.0.1:11434",
+        min_length=1,
+        description="Base URL of the local Ollama HTTP API.",
+    )
+    OLLAMA_MODEL: str = Field(
+        default="qwen2.5:1.5b",
+        min_length=1,
+        max_length=100,
+        description="Configured Ollama model tag used for lead qualification.",
+    )
+    OLLAMA_TIMEOUT_SECONDS: float = Field(
+        default=60.0,
+        ge=1.0,
+        le=300.0,
+        description="HTTP timeout in seconds for a single Ollama inference request.",
+    )
+    OLLAMA_TEMPERATURE: float = Field(
+        default=0.1,
+        ge=0.0,
+        le=1.0,
+        description="Low sampling temperature for deterministic structured extraction.",
+    )
+    OLLAMA_MAX_OUTPUT_TOKENS: int = Field(
+        default=512,
+        ge=64,
+        le=2048,
+        description="Maximum generated tokens per qualification response.",
+    )
+    OLLAMA_NUM_CTX: int = Field(
+        default=2048,
+        ge=512,
+        le=8192,
+        description="Context window size (tokens) to bound memory usage.",
+    )
+
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",
@@ -113,6 +150,15 @@ class Settings(BaseSettings):
     def validate_test_database_url(cls, value: str | None) -> str | None:
         """Ensure TEST_DATABASE_URL uses a valid PostgreSQL scheme when set."""
         return _validate_postgres_url(value, "TEST_DATABASE_URL")
+
+    @field_validator("OLLAMA_BASE_URL")
+    @classmethod
+    def validate_ollama_base_url(cls, value: str) -> str:
+        """Ensure OLLAMA_BASE_URL uses http/https and strip trailing slash."""
+        stripped = value.strip().rstrip("/")
+        if not stripped.startswith(("http://", "https://")):
+            raise ValueError("OLLAMA_BASE_URL must start with http:// or https://.")
+        return stripped
 
     def require_database_url(self) -> str:
         """Return DATABASE_URL or raise a clear error when missing."""
