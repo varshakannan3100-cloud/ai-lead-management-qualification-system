@@ -109,6 +109,12 @@ def reset_request_context(
     _request_id_ctx.reset(req_token)
 
 
+def clear_correlation_context() -> None:
+    """Reset correlation ContextVars (useful after non-HTTP background/unit calls)."""
+    _correlation_ctx.set(None)
+    _request_id_ctx.set(None)
+
+
 def bind_correlation_context(**fields: Any) -> None:
     """Attach safe correlation fields (e.g. lead_id, score_id) to the current context."""
     current = get_correlation_context()
@@ -135,8 +141,13 @@ def sanitize_log_text(value: str, *, max_len: int = 500) -> str:
     return cleaned
 
 
+_NON_SENSITIVE_KEYS = frozenset({"prompt_version", "scoring_version"})
+
+
 def _is_sensitive_key(key: str) -> bool:
     lowered = key.lower()
+    if lowered in _NON_SENSITIVE_KEYS:
+        return False
     return any(token in lowered for token in _SENSITIVE_KEY_TOKENS)
 
 

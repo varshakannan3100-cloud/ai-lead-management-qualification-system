@@ -57,7 +57,7 @@ Project 1/
 7. **Qualification Engine**: Implement deterministic Python scoring rules and classify leads as Hot, Warm, or Cold.
 8. **n8n Automation**: Trigger n8n workflows via webhooks for automated email replies, sales alerts, and follow-ups.
 9. **Error Handling & Logging** *(Completed)*: Centralized exception handling, standardized error responses, structured logging with redaction, request correlation, and health/readiness probes.
-10. **Testing**: Build a Pytest suite covering API endpoints, validation schemas, scoring rules, and integrations.
+10. **Testing** *(Completed)*: Comprehensive `unittest` suite (88 tests, 92.95% statement / 82.64% branch coverage) covering API contracts, concurrency, security, scoring boundaries, and live E2E regression.
 11. **Dockerization**: Package the application with `Dockerfile`, `docker-compose.yml`, and container environment configuration.
 12. **Deployment & Portfolio Documentation**: Deploy the system to Render (or compatible host), finalize documentation, and record a demo.
 
@@ -124,6 +124,45 @@ For `422` validation errors, `error.details` and `detail` contain sanitized vali
 ### Known Limitations
 
 - Full receiver-side HMAC verification (`X-Automation-Signature`) is not enforced inside the n8n Code node because n8n parses JSON payloads prior to Code execution and restricts `process.env` access by default; inbound n8n webhook authentication relies on `X-Automation-Secret` plus the 300-second `X-Automation-Timestamp` replay check.
+- Public lead-management endpoints (`/api/v1/leads*`) do not yet implement full production authentication and authorization controls.
 - Local n8n image `1.85.4` requires a security review before production deployment.
-- Live integration testing with Docker Desktop (`host.docker.internal`) binds FastAPI to `0.0.0.0:8000` locally; keep local firewall and external exposure disabled in local dev.
-- Concurrent duplicate `/authorize` calls and permanent max-attempt failure paths beyond existing integration tests warrant further load/edge-case verification before production rollout.
+- Live Docker-to-host testing (`host.docker.internal`) requires binding FastAPI to `0.0.0.0:8000` locally; local network exposure must be reviewed and restricted before non-local deployment.
+- AI qualification quality is constrained by the lightweight local `qwen2.5:1.5b` model; deterministic extraction and semantic safeguards mitigate—but cannot eliminate—prompt injection risks.
+- Deterministic scoring weights and thresholds (`lead_scoring_v1.0`) have not yet been calibrated against real-world sales conversion data.
+
+## Testing & Reliability (Step 10)
+
+### Testing Strategy & Categories
+
+Automated verification uses Python's standard `unittest` framework across isolated unit tests, mocked external-dependency tests, and PostgreSQL integration tests running strictly against an isolated `TEST_DATABASE_URL` (`lead_management_test`):
+
+- **Foundation & Config** ([`tests/test_foundation.py`](tests/test_foundation.py)): Settings validation, health/root/OpenAPI routes, lifespan startup/shutdown.
+- **Database & Migrations** ([`tests/test_database.py`](tests/test_database.py)): Schema verification, PostgreSQL persistence, transaction rollback, secret sanitization.
+- **Lead Management** ([`tests/test_lead_management.py`](tests/test_lead_management.py), [`tests/test_leads.py`](tests/test_leads.py)): Payload validation, whitespace/Unicode/length limits, filtering, literal wildcards, sorting, pagination, partial updates.
+- **AI Qualification & Hardening** ([`tests/test_qualification.py`](tests/test_qualification.py), [`tests/test_qualification_hardening.py`](tests/test_qualification_hardening.py)): Structured schema validation, deterministic budget/timeline extraction, semantic reconciliation, prompt-injection safeguards, Ollama error handling.
+- **Deterministic Scoring** ([`tests/test_scoring.py`](tests/test_scoring.py)): Policy validation, currency tiers, exact classification boundaries (`0/39/40/74/75/100`), human review blocks, staleness detection.
+- **n8n Automation** ([`tests/test_automation.py`](tests/test_automation.py)): Outbox idempotency, PII minimization, webhook signing, atomic claiming, state transitions, retry scheduling, recovery.
+- **Error Handling & Observability** ([`tests/test_error_handling_and_logging.py`](tests/test_error_handling_and_logging.py)): `X-Request-ID` validation/concurrency isolation, log redaction, centralized handlers, `/ready` degradation.
+- **System Reliability & Concurrency** ([`tests/test_system_reliability.py`](tests/test_system_reliability.py)): Concurrent multi-session `/authorize` lock serialization, max-retry exhaustion (`FAILED`), late/out-of-order callback rejection, security boundary tests, timeline/budget boundary tests, HTTPX readiness transport coverage.
+
+### Running Tests & Coverage Locally
+
+1. Configure non-OneDrive `.env` (or `APP_ENV_FILE`) with isolated `DATABASE_URL` (`lead_management`) and `TEST_DATABASE_URL` (`lead_management_test`) PostgreSQL credentials (`requirements-dev.txt` installs `coverage` separately from `requirements.txt`).
+2. Run the full automated suite (`88` tests):
+   ```powershell
+   .\.venv\Scripts\python.exe -m unittest discover -s tests -v
+   ```
+3. Measure statement and branch coverage:
+   ```powershell
+   .\.venv\Scripts\coverage.exe erase
+   .\.venv\Scripts\coverage.exe run --branch --source=app -m unittest discover -s tests -q
+   .\.venv\Scripts\coverage.exe report -m
+   ```
+
+### Live End-to-End Verification Procedure & Representative Results
+
+1. Ensure PostgreSQL (`a3-lead-postgres`), Ollama (`qwen2.5:1.5b`), and n8n (`a3-lead-n8n` with active dry-run workflow) are running.
+2. Start FastAPI (`uvicorn app.main:app --host 0.0.0.0 --port 8000` temporarily for Docker `host.docker.internal` callbacks) and verify `GET /ready` returns `200` (`"ready"`).
+3. Submit a synthetic lead (`POST /api/v1/leads`), qualify (`POST /qualify`), unload Ollama (`ollama stop qwen2.5:1.5b`), score (`POST /score`), and trigger automation (`POST /automation` with `{"dispatch": true}`).
+4. Verify `GET /api/v1/automation/events/{event_id}` reaches `"succeeded"` (`dry_run=true`) with an `external_execution_id` and correlated `request_id`/`lead_id`/`analysis_id`/`score_id`/`automation_event_id` in structured logs.
+5. **Representative Local Latencies (8 GB RAM Laptop):** Lead submission `~40ms`, lead retrieval `~10ms`, deterministic scoring `~75ms`, `/ready` `~1.15s`, automation dispatch `~827ms`, cold `qwen2.5:1.5b` inference `~21.7s` (measured locally on synthetic test data; not production benchmarks).

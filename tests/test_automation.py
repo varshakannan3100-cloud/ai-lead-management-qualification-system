@@ -16,6 +16,7 @@ from sqlalchemy import text
 from sqlalchemy.orm import sessionmaker
 
 from app.core.config import Settings, get_settings
+from app.core.logging import clear_correlation_context
 from app.core.prompts.lead_qualification import LeadInferenceInput, compute_lead_fingerprint
 from app.db.models.automation_event import AutomationEvent
 from app.db.models.lead import Lead
@@ -217,6 +218,7 @@ class TestAutomationPostgresAndAPI(unittest.TestCase):
 
     def tearDown(self) -> None:
         app.dependency_overrides.pop(get_n8n_client, None)
+        clear_correlation_context()
 
     def _seed_scored_lead(
         self,

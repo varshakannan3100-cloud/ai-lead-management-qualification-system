@@ -443,18 +443,34 @@ def authorize_event_execution(
     *,
     policy: ScoringPolicy | None = None,
     settings: Settings | None = None,
+    claim_execution: bool = True,
 ) -> AutomationAuthorizationResponse | None:
-    """Re-verify safety, freshness, and eligibility immediately before execution."""
+    """Re-verify safety, freshness, and eligibility immediately before execution.
+
+    Acquires a PostgreSQL row lock (`FOR UPDATE`) so concurrent authorization
+    checks serialize cleanly. When `claim_execution=True` on an active
+    `processing` attempt, at most one caller per `attempt_count` may receive
+    `authorized=True`.
+    """
     active_policy = policy or get_scoring_policy()
     active_settings = settings or get_settings()
 
-    event = db.get(AutomationEvent, event_id)
+    event = db.execute(
+        select(AutomationEvent)
+        .where(AutomationEvent.id == event_id)
+        .with_for_update()
+    ).scalar_one_or_none()
     if event is None:
         return None
+    event_lead_id = event.lead_id
+    event_analysis_id = event.analysis_id
+    event_score_id = event.score_id
+    event_attempt_count = event.attempt_count
+    event_dry_run = event.dry_run
     bind_correlation_context(
-        lead_id=event.lead_id,
-        analysis_id=event.analysis_id,
-        score_id=event.score_id,
+        lead_id=event_lead_id,
+        analysis_id=event_analysis_id,
+        score_id=event_score_id,
         automation_event_id=event.id,
     )
 
@@ -469,8 +485,20 @@ def authorize_event_execution(
         AutomationEventStatus.SUCCEEDED,
         AutomationEventStatus.BLOCKED,
         AutomationEventStatus.CANCELLED,
+        AutomationEventStatus.FAILED,
     }:
         block_reasons.append(f"Event is in non-executable status '{current_status.value}'.")
+
+    duplicate_processing_claim = False
+    if (
+        claim_execution
+        and current_status == AutomationEventStatus.PROCESSING
+        and event.attempt_count > 0
+        and isinstance(event.payload, dict)
+        and event.payload.get("_authorized_attempt") == event.attempt_count
+    ):
+        duplicate_processing_claim = True
+        block_reasons.append("Execution attempt already authorized.")
 
     lead = db.get(Lead, event.lead_id)
     analysis = db.get(LeadAnalysis, event.analysis_id)
@@ -530,10 +558,28 @@ def authorize_event_execution(
     deduped_blocks = list(dict.fromkeys(block_reasons))
     authorized = len(deduped_blocks) == 0
 
-    if not authorized and current_status in {
-        AutomationEventStatus.PENDING,
-        AutomationEventStatus.PROCESSING,
-    }:
+    if (
+        authorized
+        and claim_execution
+        and current_status == AutomationEventStatus.PROCESSING
+        and event.attempt_count > 0
+    ):
+        updated_payload = dict(event.payload or {})
+        updated_payload["_authorized_attempt"] = event.attempt_count
+        event.payload = updated_payload
+        event.updated_at = datetime.now(timezone.utc)
+        db.commit()
+        db.refresh(event)
+
+    if (
+        not authorized
+        and not duplicate_processing_claim
+        and current_status
+        in {
+            AutomationEventStatus.PENDING,
+            AutomationEventStatus.PROCESSING,
+        }
+    ):
         event.status = AutomationEventStatus.BLOCKED.value
         event.last_error_code = "AUTHORIZATION_BLOCKED"
         event.last_error_message = "; ".join(deduped_blocks)[:500]
@@ -542,28 +588,40 @@ def authorize_event_execution(
         db.commit()
         db.refresh(event)
         current_status = AutomationEventStatus.BLOCKED
+    elif duplicate_processing_claim:
+        # Release row lock cleanly without blocking the legitimate active execution.
+        db.rollback()
 
     if not authorized:
         log_event(
             logger,
             logging.WARNING,
-            "automation.authorization.denied",
-            "Automation event blocked by pre-execution authorization checks.",
-            lead_id=event.lead_id,
-            analysis_id=event.analysis_id,
-            score_id=event.score_id,
-            automation_event_id=event.id,
-            error_code="AUTHORIZATION_BLOCKED",
+            "automation.authorization.duplicate_denied"
+            if duplicate_processing_claim
+            else "automation.authorization.denied",
+            "Duplicate concurrent authorization denied for active execution attempt."
+            if duplicate_processing_claim
+            else "Automation event blocked by pre-execution authorization checks.",
+            lead_id=event_lead_id,
+            analysis_id=event_analysis_id,
+            score_id=event_score_id,
+            automation_event_id=event_id,
+            attempt_number=event_attempt_count,
+            error_code=(
+                "DUPLICATE_AUTHORIZATION_DENIED"
+                if duplicate_processing_claim
+                else "AUTHORIZATION_BLOCKED"
+            ),
             extra_fields={"block_count": len(deduped_blocks)},
         )
 
     return AutomationAuthorizationResponse(
-        event_id=event.id,
-        lead_id=event.lead_id,
+        event_id=event_id,
+        lead_id=event_lead_id,
         authorized=authorized,
         event_status=current_status,
         workflow_type=workflow_type,
-        dry_run=event.dry_run,
+        dry_run=event_dry_run,
         contact_authorization=contact_auth,
         block_reasons=deduped_blocks,
     )
@@ -607,7 +665,11 @@ def dispatch_automation_event(
 
     with session_factory() as db:
         auth = authorize_event_execution(
-            db, event_id, policy=active_policy, settings=active_settings
+            db,
+            event_id,
+            policy=active_policy,
+            settings=active_settings,
+            claim_execution=False,
         )
         if auth is None:
             return None
@@ -795,13 +857,22 @@ def handle_execution_callback(
     callback: AutomationCallbackRequest,
 ) -> AutomationEvent | None:
     """Process an authenticated n8n execution result callback safely and idempotently."""
-    event = db.get(AutomationEvent, event_id)
+    event = db.execute(
+        select(AutomationEvent)
+        .where(AutomationEvent.id == event_id)
+        .with_for_update()
+    ).scalar_one_or_none()
     if event is None:
         return None
+    event_lead_id = event.lead_id
+    event_analysis_id = event.analysis_id
+    event_score_id = event.score_id
+    event_attempt_count = event.attempt_count
+    event_dry_run = event.dry_run
     bind_correlation_context(
-        lead_id=event.lead_id,
-        analysis_id=event.analysis_id,
-        score_id=event.score_id,
+        lead_id=event_lead_id,
+        analysis_id=event_analysis_id,
+        score_id=event_score_id,
         automation_event_id=event.id,
     )
 
@@ -821,6 +892,15 @@ def handle_execution_callback(
             db.commit()
             db.refresh(event)
         return event
+
+    if (
+        event.external_execution_id
+        and callback.external_execution_id
+        and callback.external_execution_id != event.external_execution_id
+    ):
+        raise AutomationStateError(
+            "Callback execution ID does not match the active execution attempt."
+        )
 
     try:
         validate_status_transition(current_status, target_status)

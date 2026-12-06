@@ -1,0 +1,2 @@
+# Development and testing dependencies (kept separate from production requirements.txt)
+coverage==7.18.0
