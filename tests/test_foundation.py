@@ -87,6 +87,24 @@ class TestSettings(unittest.TestCase):
             self.assertIn("Invalid application configuration", str(ctx.exception))
             self.assertIn("ENVIRONMENT", str(ctx.exception))
 
+    def test_database_host_overrides_preserve_credentials(self) -> None:
+        settings = Settings(
+            _env_file=None,
+            DATABASE_URL="postgresql+psycopg://lead_dev:pw_dev@127.0.0.1:5432/lead_management",
+            TEST_DATABASE_URL="postgresql+psycopg://lead_test:pw_test@127.0.0.1:5432/lead_management_test",
+            DB_HOST_OVERRIDE="a3-lead-postgres",
+            TEST_DB_HOST_OVERRIDE="a3-lead-postgres",
+        )
+        self.assertEqual(
+            settings.DATABASE_URL,
+            "postgresql+psycopg://lead_dev:pw_dev@a3-lead-postgres:5432/lead_management",
+        )
+        self.assertEqual(
+            settings.TEST_DATABASE_URL,
+            "postgresql+psycopg://lead_test:pw_test@a3-lead-postgres:5432/lead_management_test",
+        )
+        self.assertNotIn("pw_dev", repr(settings))
+
 
 class TestFoundationEndpoints(unittest.TestCase):
     """Verify FastAPI lifespan, core endpoints, and OpenAPI docs."""

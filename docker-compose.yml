@@ -1,0 +1,54 @@
+# Docker Compose configuration for integrating FastAPI (`a3-lead-api`) with the
+# existing `a3-lead-postgres` and `a3-lead-n8n` containers over private network `a3_lead_net`.
+#
+# Bootstrap existing containers once (non-destructive):
+#   docker network create a3_lead_net
+#   docker network connect --alias postgres a3_lead_net a3-lead-postgres
+#   docker network connect --alias n8n a3_lead_net a3-lead-n8n
+#
+# For a brand-new environment without pre-existing containers, use:
+#   docker compose -f docker-compose.fresh.yml up -d --build
+
+services:
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: a3-lead-api:1.0.0
+    container_name: a3-lead-api
+    restart: unless-stopped
+    env_file:
+      - ${APP_ENV_FILE:-${USERPROFILE:-${HOME}}/.config/a3-lead-management/.env}
+    environment:
+      DB_HOST_OVERRIDE: a3-lead-postgres
+      TEST_DB_HOST_OVERRIDE: a3-lead-postgres
+      OLLAMA_BASE_URL: http://host.docker.internal:11434
+      N8N_WEBHOOK_URL: http://a3-lead-n8n:5678/webhook/project1-lead-automation
+      LOG_FORMAT: ${LOG_FORMAT:-json}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    ports:
+      - "127.0.0.1:8000:8000"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    networks:
+      - a3_lead_net
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3).read()"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+networks:
+  a3_lead_net:
+    name: a3_lead_net
+    external: true

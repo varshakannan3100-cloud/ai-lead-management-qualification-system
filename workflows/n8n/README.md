@@ -26,8 +26,8 @@ Portable, credential-free workflow exports for the **AI Lead Management & Qualif
 - **Idempotency & Deduplication:**
   - n8n's `$getWorkflowStaticData('global').seenKeys` provides a best-effort 500-key fast filter, while PostgreSQL's unique `automation_events.idempotency_key` constraint and atomic `UPDATE ... RETURNING` claiming remain the authoritative source of truth across restarts.
 
-## Docker Networking (Windows Host <-> n8n Container)
+## Docker Networking (Containerized FastAPI <-> n8n Container)
 
-- When n8n runs inside Docker Desktop on Windows and FastAPI runs on the Windows host (`127.0.0.1:8000` or `0.0.0.0:8000`), `localhost` inside the n8n container refers to the container itself—not Windows.
-- Therefore, the HTTP Request nodes target `http://host.docker.internal:8000/api/v1/automation/...` (start Uvicorn with `--host 0.0.0.0 --port 8000` or Docker Desktop's `host.docker.internal` mapping).
-- FastAPI dispatches outbound webhooks to `http://127.0.0.1:5678/webhook/project1-lead-automation`.
+- Both `a3-lead-api` (FastAPI) and `a3-lead-n8n` (n8n) communicate over the private Docker bridge network `a3_lead_net` (with alias `n8n` and container name `a3-lead-api`).
+- Therefore, the workflow HTTP Request nodes target `http://a3-lead-api:8000/api/v1/automation/...` directly inside `a3_lead_net`, and containerized FastAPI dispatches outbound webhooks to `http://a3-lead-n8n:5678/webhook/project1-lead-automation` (host-run FastAPI uses `http://127.0.0.1:5678/webhook/project1-lead-automation`).
+- If running FastAPI directly on the Windows host instead of Docker, use `http://host.docker.internal:8000/api/v1/automation/...` in the workflow nodes.

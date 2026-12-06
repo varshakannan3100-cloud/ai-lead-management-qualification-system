@@ -1,0 +1,110 @@
+# Reproducible fresh-install Docker Compose stack for new environments where
+# `a3-lead-postgres` and `a3-lead-n8n` do NOT already exist.
+# DO NOT run this against the existing Step 4-10 environment (use docker-compose.yml instead).
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: a3-lead-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-lead_management}
+      POSTGRES_USER: ${POSTGRES_USER:-lead_dev}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in external env}
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - a3_lead_postgres_data:/var/lib/postgresql/data
+    networks:
+      a3_lead_net:
+        aliases:
+          - postgres
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-lead_dev} -d ${POSTGRES_DB:-lead_management}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  n8n:
+    image: n8nio/n8n:1.85.4
+    container_name: a3-lead-n8n
+    restart: unless-stopped
+    environment:
+      N8N_ENCRYPTION_KEY: ${N8N_ENCRYPTION_KEY:?Set N8N_ENCRYPTION_KEY in external env}
+      N8N_DIAGNOSTICS_ENABLED: "false"
+      EXECUTIONS_DATA_PRUNE: "true"
+      EXECUTIONS_DATA_MAX_AGE: "168"
+      GENERIC_TIMEZONE: UTC
+    ports:
+      - "127.0.0.1:5678:5678"
+    volumes:
+      - a3_lead_n8n_data:/home/node/.n8n
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    networks:
+      a3_lead_net:
+        aliases:
+          - n8n
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: a3-lead-api:1.0.0
+    container_name: a3-lead-api
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    env_file:
+      - ${APP_ENV_FILE:-${USERPROFILE:-${HOME}}/.config/a3-lead-management/.env}
+    environment:
+      DB_HOST_OVERRIDE: postgres
+      TEST_DB_HOST_OVERRIDE: postgres
+      OLLAMA_BASE_URL: http://host.docker.internal:11434
+      N8N_WEBHOOK_URL: http://n8n:5678/webhook/project1-lead-automation
+      LOG_FORMAT: ${LOG_FORMAT:-json}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    ports:
+      - "127.0.0.1:8000:8000"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    networks:
+      - a3_lead_net
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3).read()"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  a3_lead_postgres_data:
+    name: a3_lead_postgres_data
+  a3_lead_n8n_data:
+    name: a3_lead_n8n_data
+
+networks:
+  a3_lead_net:
+    name: a3_lead_net
+    driver: bridge

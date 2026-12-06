@@ -5,8 +5,9 @@ import os
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field, ValidationError, field_validator
+from pydantic import Field, ValidationError, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from sqlalchemy.engine import make_url
 
 _EXTERNAL_DEFAULT_ENV = Path.home() / ".config" / "a3-lead-management" / ".env"
 
@@ -122,6 +123,14 @@ class Settings(BaseSettings):
     DB_ECHO: bool = Field(
         default=False,
         description="Log SQL statements (keep False outside low-level SQL debugging).",
+    )
+    DB_HOST_OVERRIDE: str | None = Field(
+        default=None,
+        description="Optional non-secret hostname override applied to DATABASE_URL (e.g. 'a3-lead-postgres' in Docker).",
+    )
+    TEST_DB_HOST_OVERRIDE: str | None = Field(
+        default=None,
+        description="Optional non-secret hostname override applied to TEST_DATABASE_URL.",
     )
 
     # Local Ollama LLM inference configuration (conservative defaults for ~8GB RAM laptop)
@@ -264,6 +273,25 @@ class Settings(BaseSettings):
     def validate_n8n_webhook_url(cls, value: str | None) -> str | None:
         """Ensure N8N_WEBHOOK_URL uses http/https when configured."""
         return _validate_http_url(value, "N8N_WEBHOOK_URL")
+
+    @model_validator(mode="after")
+    def apply_database_host_overrides(self) -> "Settings":
+        """Allow non-secret container hostname overrides without duplicating credential files."""
+        if self.DATABASE_URL and self.DB_HOST_OVERRIDE:
+            target_host = self.DB_HOST_OVERRIDE.strip()
+            if target_host:
+                parsed = make_url(self.DATABASE_URL)
+                self.DATABASE_URL = parsed.set(host=target_host).render_as_string(
+                    hide_password=False
+                )
+        if self.TEST_DATABASE_URL and self.TEST_DB_HOST_OVERRIDE:
+            target_test_host = self.TEST_DB_HOST_OVERRIDE.strip()
+            if target_test_host:
+                parsed_test = make_url(self.TEST_DATABASE_URL)
+                self.TEST_DATABASE_URL = parsed_test.set(host=target_test_host).render_as_string(
+                    hide_password=False
+                )
+        return self
 
     def require_database_url(self) -> str:
         """Return DATABASE_URL or raise a clear error when missing."""

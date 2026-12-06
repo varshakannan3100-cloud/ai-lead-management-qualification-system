@@ -1,0 +1,39 @@
+# Version control & local environments
+.git
+.gitignore
+.venv
+venv
+env
+
+# Python caches & coverage/test artifacts
+__pycache__
+**/__pycache__
+*.py[cod]
+*$py.class
+.pytest_cache
+.mypy_cache
+.ruff_cache
+.coverage
+.coverage.*
+coverage.xml
+htmlcov
+tests
+requirements-dev.txt
+
+# Environment files & secrets (never bake into image)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# IDE, OS, logs, docs & binary assets not needed at runtime
+.vscode
+.idea
+*.log
+*.tmp
+*.bak
+*.png
+README.md
+workflows
+scratch

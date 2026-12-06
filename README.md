@@ -58,7 +58,7 @@ Project 1/
 8. **n8n Automation**: Trigger n8n workflows via webhooks for automated email replies, sales alerts, and follow-ups.
 9. **Error Handling & Logging** *(Completed)*: Centralized exception handling, standardized error responses, structured logging with redaction, request correlation, and health/readiness probes.
 10. **Testing** *(Completed)*: Comprehensive `unittest` suite (88 tests, 92.95% statement / 82.64% branch coverage) covering API contracts, concurrency, security, scoring boundaries, and live E2E regression.
-11. **Dockerization**: Package the application with `Dockerfile`, `docker-compose.yml`, and container environment configuration.
+11. **Dockerization** *(Completed)*: Package FastAPI with [`Dockerfile`](Dockerfile), [`.dockerignore`](.dockerignore), [`docker-compose.yml`](docker-compose.yml) (existing-infra non-destructive integration), and [`docker-compose.fresh.yml`](docker-compose.fresh.yml) over private Docker network `a3_lead_net`.
 12. **Deployment & Portfolio Documentation**: Deploy the system to Render (or compatible host), finalize documentation, and record a demo.
 
 ## Error Handling & Observability (Step 9)
@@ -166,3 +166,77 @@ Automated verification uses Python's standard `unittest` framework across isolat
 3. Submit a synthetic lead (`POST /api/v1/leads`), qualify (`POST /qualify`), unload Ollama (`ollama stop qwen2.5:1.5b`), score (`POST /score`), and trigger automation (`POST /automation` with `{"dispatch": true}`).
 4. Verify `GET /api/v1/automation/events/{event_id}` reaches `"succeeded"` (`dry_run=true`) with an `external_execution_id` and correlated `request_id`/`lead_id`/`analysis_id`/`score_id`/`automation_event_id` in structured logs.
 5. **Representative Local Latencies (8 GB RAM Laptop):** Lead submission `~40ms`, lead retrieval `~10ms`, deterministic scoring `~75ms`, `/ready` `~1.15s`, automation dispatch `~827ms`, cold `qwen2.5:1.5b` inference `~21.7s` (measured locally on synthetic test data; not production benchmarks).
+
+## Dockerization & Containerized Infrastructure (Step 11)
+
+### Containerized Architecture
+
+- **FastAPI (`a3-lead-api`, `a3-lead-api:1.0.0`):** Built from `python:3.13-slim-bookworm`, runs as non-root `appuser` (`uid=10001`), listens on `0.0.0.0:8000` internally and publishes `127.0.0.1:8000:8000`.
+- **PostgreSQL (`a3-lead-postgres`, `postgres:16-alpine`):** Persisted via volume `a3_lead_postgres_data`, bound to `127.0.0.1:5432`.
+- **n8n (`a3-lead-n8n`, `n8nio/n8n:1.85.4`):** Persisted via volume `a3_lead_n8n_data`, bound to `127.0.0.1:5678`, calling `http://a3-lead-api:8000` inside `a3_lead_net`.
+- **Host Ollama (`qwen2.5:1.5b`):** Continues running natively on the host (`11434`), accessed from `a3-lead-api` via `http://host.docker.internal:11434`.
+- **Private Docker Network (`a3_lead_net`):** Connects `a3-lead-api`, `a3-lead-postgres` (alias `postgres`), and `a3-lead-n8n` (alias `n8n`).
+
+### Files Added for Containerization
+
+- [`Dockerfile`](Dockerfile): Production-only `python:3.13-slim-bookworm` image, cached `pip install -r requirements.txt`, unbuffered Python without bytecode, non-root `appuser`, `SIGTERM` shutdown, lightweight `/health` `HEALTHCHECK`.
+- [`.dockerignore`](.dockerignore): Excludes `.git`, `.venv`, `__pycache__`, `.env*`, `tests/`, `requirements-dev.txt`, logs, coverage artifacts, `workflows/`, and `.png` assets from the build context.
+- [`docker-compose.yml`](docker-compose.yml): Non-destructive Compose file managing `a3-lead-api` against pre-existing `a3-lead-postgres` and `a3-lead-n8n` over external `a3_lead_net`.
+- [`docker-compose.fresh.yml`](docker-compose.fresh.yml): Isolated full-stack Compose definition (`postgres`, `n8n`, `api`) for a clean developer setup without existing containers.
+
+### Existing Environment Startup vs. Fresh Install
+
+#### Existing Environment (Preserves `a3-lead-postgres` and `a3-lead-n8n`)
+
+1. Ensure the one-time network bootstrap has connected existing containers:
+   ```powershell
+   docker network create a3_lead_net
+   docker network connect --alias postgres a3_lead_net a3-lead-postgres
+   docker network connect --alias n8n a3_lead_net a3-lead-n8n
+   ```
+2. Build and start `a3-lead-api` (secrets loaded from external `~/.config/a3-lead-management/.env` or `APP_ENV_FILE`):
+   ```powershell
+   docker compose up -d --build
+   ```
+3. Stop `a3-lead-api` cleanly without touching PostgreSQL/n8n volumes:
+   ```powershell
+   docker compose down
+   ```
+
+#### Fresh Developer Installation (No Existing Containers)
+
+1. Copy `.env.example` to a secure path **outside** synced folders (e.g., `~/.config/a3-lead-management/.env`), set strong `POSTGRES_PASSWORD`, `DATABASE_URL`, `N8N_WEBHOOK_SECRET`, `N8N_CALLBACK_SECRET`, and `N8N_ENCRYPTION_KEY`, and export `APP_ENV_FILE`, `POSTGRES_PASSWORD`, and `N8N_ENCRYPTION_KEY`.
+2. Start the full stack from [`docker-compose.fresh.yml`](docker-compose.fresh.yml):
+   ```powershell
+   docker compose -f docker-compose.fresh.yml up -d --build
+   ```
+3. Apply Alembic migrations inside the API container:
+   ```powershell
+   docker exec a3-lead-api alembic upgrade head
+   ```
+
+### Secret Management & Non-Secret Host Overrides
+
+- Secrets live strictly in the external environment file (`~/.config/a3-lead-management/.env`) mounted via Compose `env_file` (`${APP_ENV_FILE:-${USERPROFILE:-${HOME}}/.config/a3-lead-management/.env}`).
+- [`app/core/config.py`](app/core/config.py) supports non-secret `DB_HOST_OVERRIDE` / `TEST_DB_HOST_OVERRIDE` so Docker Compose swaps only the database hostname (`a3-lead-postgres`) at runtime without duplicating password files.
+- **Limitation:** Docker `env_file` passes variables into the container environment (`os.environ`) rather than Docker Secrets files; keep container inspection outputs and debug logs free of raw environment dumps.
+
+### Container Operations, Migrations & Troubleshooting
+
+- **Check Alembic state in container (avoid running migrations concurrently on multi-replica startups):**
+  ```powershell
+  docker exec a3-lead-api alembic current
+  docker exec a3-lead-api alembic check
+  ```
+- **Verify health, readiness, and logs (rotated via `json-file` `max-size=10m`, `max-file=3`):**
+  ```powershell
+  curl.exe -s http://127.0.0.1:8000/health
+  curl.exe -s http://127.0.0.1:8000/ready
+  docker logs --tail 50 a3-lead-api
+  ```
+- **Troubleshooting:** If `/ready` shows `ollama` unreachable from Docker, confirm Ollama is running natively (`ollama list`) and `host.docker.internal:host-gateway` is enabled. Never run `docker compose down -v` or `docker volume prune` against persistent data volumes.
+
+### Container Security & n8n `1.85.4` Advisory Note
+
+- `a3-lead-api` executes as non-root `appuser`, drops all Linux capabilities (`cap_drop: [ALL]`), enables `no-new-privileges:true`, and binds only `127.0.0.1:8000`.
+- **Pre-Production Blocker — n8n `1.85.4`:** Official n8n security advisories published after `1.85.4` include critical vulnerabilities affecting the `1.65.0`–`1.120.4` / `1.x` series (including `CVE-2025-68613` / `GHSA-v98v-ff95-f3cp` CVSS 9.9 CISA KEV expression RCE, `CVE-2026-21858` CVSS 10.0 affecting form-based file uploads, and `CVE-2026-21877` CVSS 9.9). Although local `a3-lead-n8n` is bound only to `127.0.0.1:5678` without public Form Triggers, **upgrading n8n to `>= 1.123.x` or a current patched `2.x` release is mandatory before any non-local deployment**.

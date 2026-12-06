@@ -61,7 +61,7 @@
     {
       "parameters": {
         "method": "POST",
-        "url": "=http://host.docker.internal:8000/api/v1/automation/events/{{$json.event_id}}/authorize",
+        "url": "=http://a3-lead-api:8000/api/v1/automation/events/{{$json.event_id}}/authorize",
         "authentication": "genericCredentialType",
         "genericAuthType": "httpHeaderAuth",
         "sendHeaders": true,
@@ -277,7 +277,7 @@
     {
       "parameters": {
         "method": "POST",
-        "url": "=http://host.docker.internal:8000/api/v1/automation/events/{{$json.event_id}}/callback",
+        "url": "=http://a3-lead-api:8000/api/v1/automation/events/{{$json.event_id}}/callback",
         "authentication": "genericCredentialType",
         "genericAuthType": "httpHeaderAuth",
         "sendHeaders": true,
