@@ -1,14 +1,18 @@
 """Lead persistence and query service operations."""
 
 from datetime import datetime, timezone
+import logging
 from uuid import UUID, uuid4
 
 from sqlalchemy import ColumnElement, func, or_, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from app.core.logging import bind_correlation_context, log_event
 from app.db.models.lead import Lead
 from app.schemas.lead import LeadCreate, LeadSortBy, LeadStatus, LeadUpdate, SortOrder
+
+logger = logging.getLogger("app.services.lead")
 
 _SORT_COLUMN_MAP: dict[LeadSortBy, ColumnElement] = {
     LeadSortBy.CREATED_AT: Lead.created_at,
@@ -79,6 +83,7 @@ def create_lead(db: Session, payload: LeadCreate) -> Lead:
         status=LeadStatus.NEW.value,
         created_at=datetime.now(timezone.utc),
     )
+    bind_correlation_context(lead_id=lead.id)
     db.add(lead)
     try:
         db.commit()
@@ -86,11 +91,20 @@ def create_lead(db: Session, payload: LeadCreate) -> Lead:
         db.rollback()
         raise
     db.refresh(lead)
+    log_event(
+        logger,
+        logging.INFO,
+        "lead.created",
+        "Lead persisted in PostgreSQL.",
+        lead_id=lead.id,
+        extra_fields={"status": lead.status},
+    )
     return lead
 
 
 def get_lead_by_id(db: Session, lead_id: UUID) -> Lead | None:
     """Retrieve a single lead by its UUID primary key."""
+    bind_correlation_context(lead_id=lead_id)
     return db.get(Lead, lead_id)
 
 
@@ -151,4 +165,12 @@ def update_lead(db: Session, lead_id: UUID, payload: LeadUpdate) -> Lead | None:
         db.rollback()
         raise
     db.refresh(lead)
+    log_event(
+        logger,
+        logging.INFO,
+        "lead.updated",
+        "Lead updated in PostgreSQL.",
+        lead_id=lead.id,
+        extra_fields={"updated_fields": sorted(updates.keys()), "status": lead.status},
+    )
     return lead

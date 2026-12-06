@@ -35,7 +35,13 @@ from app.schemas.scoring import (
     LeadScoreResponse,
     ScoreBreakdown,
 )
-from app.schemas.system import HealthResponse, RootResponse
+from app.schemas.error import ErrorDetail, ErrorResponse, ValidationErrorItem
+from app.schemas.system import (
+    DependencyReadiness,
+    HealthResponse,
+    ReadinessResponse,
+    RootResponse,
+)
 
 __all__ = [
     "AutomationAuthorizationResponse",
@@ -48,7 +54,10 @@ __all__ = [
     "BudgetClarity",
     "BuyingIntent",
     "ContactAuthorizationStatus",
+    "DependencyReadiness",
     "DispatchPendingResponse",
+    "ErrorDetail",
+    "ErrorResponse",
     "HealthResponse",
     "LeadAIAnalysis",
     "LeadAnalysisResponse",
@@ -61,10 +70,12 @@ __all__ = [
     "LeadStatus",
     "LeadUpdate",
     "PaginatedLeadsResponse",
+    "ReadinessResponse",
     "RequirementsClarity",
     "RootResponse",
     "ScoreBreakdown",
     "SortOrder",
     "UrgencyLevel",
+    "ValidationErrorItem",
     "VerifiedLeadFacts",
 ]

@@ -2,6 +2,7 @@
 
 from datetime import datetime, timedelta, timezone
 import hashlib
+import logging
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -10,6 +11,8 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import Settings, get_settings
+from app.core.exceptions import AutomationPrerequisiteError, AutomationStateError
+from app.core.logging import bind_correlation_context, log_event
 from app.core.prompts.lead_qualification import LeadInferenceInput, compute_lead_fingerprint
 from app.core.scoring_policy import ScoringPolicy, get_scoring_policy
 from app.db.models.automation_event import AutomationEvent
@@ -37,12 +40,24 @@ from app.services.scoring_engine import (
 )
 
 
-class AutomationPrerequisiteError(Exception):
-    """Raised when qualification prerequisites or safety checks block event creation."""
+logger = logging.getLogger("app.services.automation")
 
-
-class AutomationStateError(Exception):
-    """Raised when an invalid automation event state transition is attempted."""
+__all__ = [
+    "AutomationPrerequisiteError",
+    "AutomationStateError",
+    "authorize_event_execution",
+    "claim_event_for_dispatch",
+    "compute_idempotency_key",
+    "create_automation_event",
+    "dispatch_automation_event",
+    "dispatch_pending_events",
+    "evaluate_contact_authorization",
+    "get_automation_event",
+    "handle_execution_callback",
+    "list_lead_automation_events",
+    "recover_interrupted_events",
+    "to_event_response",
+]
 
 
 def compute_idempotency_key(
@@ -261,6 +276,7 @@ def create_automation_event(
     lead = db.get(Lead, lead_id)
     if lead is None:
         return None
+    bind_correlation_context(lead_id=lead_id)
 
     latest_analysis = db.execute(
         select(LeadAnalysis)
@@ -272,6 +288,7 @@ def create_automation_event(
         raise AutomationPrerequisiteError(
             "Lead has no AI analysis yet. Run qualification and scoring first."
         )
+    bind_correlation_context(analysis_id=latest_analysis.id)
 
     latest_score = db.execute(
         select(LeadScore)
@@ -283,6 +300,7 @@ def create_automation_event(
         raise AutomationPrerequisiteError(
             "Lead has no qualification score yet. Run POST /api/v1/leads/{lead_id}/score first."
         )
+    bind_correlation_context(score_id=latest_score.id)
 
     live_eligible, live_blocks, live_review, is_stale = _evaluate_live_checks(
         lead=lead,
@@ -316,6 +334,18 @@ def create_automation_event(
         select(AutomationEvent).where(AutomationEvent.idempotency_key == idempotency_key)
     ).scalar_one_or_none()
     if existing is not None and existing.status != AutomationEventStatus.CANCELLED.value:
+        bind_correlation_context(automation_event_id=existing.id)
+        log_event(
+            logger,
+            logging.INFO,
+            "automation.event.deduplicated",
+            "Returned existing automation outbox event via idempotency key.",
+            lead_id=lead.id,
+            analysis_id=latest_analysis.id,
+            score_id=latest_score.id,
+            automation_event_id=existing.id,
+            extra_fields={"workflow_type": existing.workflow_type, "status": existing.status},
+        )
         return existing, False
 
     contact_auth = evaluate_contact_authorization(
@@ -388,6 +418,22 @@ def create_automation_event(
         raise
 
     db.refresh(record)
+    bind_correlation_context(automation_event_id=record.id)
+    log_event(
+        logger,
+        logging.INFO,
+        "automation.event.created",
+        "Persisted automation outbox event.",
+        lead_id=record.lead_id,
+        analysis_id=record.analysis_id,
+        score_id=record.score_id,
+        automation_event_id=record.id,
+        extra_fields={
+            "event_type": record.event_type,
+            "workflow_type": record.workflow_type,
+            "dry_run": record.dry_run,
+        },
+    )
     return record, True
 
 
@@ -405,6 +451,12 @@ def authorize_event_execution(
     event = db.get(AutomationEvent, event_id)
     if event is None:
         return None
+    bind_correlation_context(
+        lead_id=event.lead_id,
+        analysis_id=event.analysis_id,
+        score_id=event.score_id,
+        automation_event_id=event.id,
+    )
 
     event_type = AutomationEventType(event.event_type)
     workflow_type = AutomationWorkflowType(event.workflow_type)
@@ -491,6 +543,20 @@ def authorize_event_execution(
         db.refresh(event)
         current_status = AutomationEventStatus.BLOCKED
 
+    if not authorized:
+        log_event(
+            logger,
+            logging.WARNING,
+            "automation.authorization.denied",
+            "Automation event blocked by pre-execution authorization checks.",
+            lead_id=event.lead_id,
+            analysis_id=event.analysis_id,
+            score_id=event.score_id,
+            automation_event_id=event.id,
+            error_code="AUTHORIZATION_BLOCKED",
+            extra_fields={"block_count": len(deduped_blocks)},
+        )
+
     return AutomationAuthorizationResponse(
         event_id=event.id,
         lead_id=event.lead_id,
@@ -557,6 +623,18 @@ def dispatch_automation_event(
         max_attempts = claimed.max_attempts
 
     try:
+        log_event(
+            logger,
+            logging.INFO,
+            "automation.dispatch.attempted",
+            "Dispatching automation event to n8n webhook.",
+            lead_id=claimed.lead_id,
+            analysis_id=claimed.analysis_id,
+            score_id=claimed.score_id,
+            automation_event_id=event_id,
+            attempt_number=attempt_count,
+            extra_fields={"max_attempts": max_attempts},
+        )
         dispatch_result = n8n_client.dispatch_event(
             payload=payload,
             idempotency_key=idempotency_key,
@@ -573,6 +651,16 @@ def dispatch_automation_event(
                 event.completed_at = datetime.now(timezone.utc)
                 db.commit()
                 db.refresh(event)
+            log_event(
+                logger,
+                logging.ERROR,
+                "automation.dispatch.failed",
+                "Permanent dispatch failure: n8n configuration missing.",
+                lead_id=claimed.lead_id,
+                automation_event_id=event_id,
+                attempt_number=attempt_count,
+                error_code="N8N_NOT_CONFIGURED",
+            )
             return event
 
     with session_factory() as db:
@@ -587,6 +675,18 @@ def dispatch_automation_event(
                 event.external_execution_id = dispatch_result.external_execution_id
             event.last_error_code = None
             event.last_error_message = None
+            log_event(
+                logger,
+                logging.INFO,
+                "automation.dispatch.succeeded",
+                "n8n webhook accepted automation dispatch.",
+                lead_id=event.lead_id,
+                analysis_id=event.analysis_id,
+                score_id=event.score_id,
+                automation_event_id=event.id,
+                external_execution_id=event.external_execution_id,
+                attempt_number=attempt_count,
+            )
             # Remains in PROCESSING until n8n reports workflow completion via /callback.
         elif dispatch_result.retryable and attempt_count < max_attempts:
             delay_seconds = active_settings.N8N_RETRY_BASE_DELAY_SECONDS * (
@@ -596,12 +696,33 @@ def dispatch_automation_event(
             event.next_retry_at = now + timedelta(seconds=delay_seconds)
             event.last_error_code = dispatch_result.error_code
             event.last_error_message = dispatch_result.error_message
+            log_event(
+                logger,
+                logging.WARNING,
+                "automation.dispatch.retry_scheduled",
+                "Transient n8n dispatch failure; retry scheduled.",
+                lead_id=event.lead_id,
+                automation_event_id=event.id,
+                attempt_number=attempt_count,
+                error_code=dispatch_result.error_code,
+                extra_fields={"retry_delay_seconds": delay_seconds},
+            )
         else:
             event.status = AutomationEventStatus.FAILED.value
             event.next_retry_at = None
             event.last_error_code = dispatch_result.error_code
             event.last_error_message = dispatch_result.error_message
             event.completed_at = now
+            log_event(
+                logger,
+                logging.ERROR,
+                "automation.dispatch.failed",
+                "Automation dispatch failed permanently.",
+                lead_id=event.lead_id,
+                automation_event_id=event.id,
+                attempt_number=attempt_count,
+                error_code=dispatch_result.error_code,
+            )
 
         db.commit()
         db.refresh(event)
@@ -677,6 +798,12 @@ def handle_execution_callback(
     event = db.get(AutomationEvent, event_id)
     if event is None:
         return None
+    bind_correlation_context(
+        lead_id=event.lead_id,
+        analysis_id=event.analysis_id,
+        score_id=event.score_id,
+        automation_event_id=event.id,
+    )
 
     current_status = AutomationEventStatus(event.status)
     target_status = AutomationEventStatus(callback.status)
@@ -724,6 +851,26 @@ def handle_execution_callback(
         db.rollback()
         raise
     db.refresh(event)
+    bind_correlation_context(
+        lead_id=event.lead_id,
+        analysis_id=event.analysis_id,
+        score_id=event.score_id,
+        automation_event_id=event.id,
+        external_execution_id=event.external_execution_id,
+    )
+    log_event(
+        logger,
+        logging.INFO if target_status == AutomationEventStatus.SUCCEEDED else logging.WARNING,
+        "automation.callback.processed",
+        f"Automation callback recorded status '{event.status}'.",
+        lead_id=event.lead_id,
+        analysis_id=event.analysis_id,
+        score_id=event.score_id,
+        automation_event_id=event.id,
+        external_execution_id=event.external_execution_id,
+        error_code=event.last_error_code,
+        extra_fields={"status": event.status},
+    )
     return event
 
 
@@ -760,6 +907,13 @@ def recover_interrupted_events(
 
     if recovered_ids:
         db.commit()
+        log_event(
+            logger,
+            logging.WARNING,
+            "automation.recovery.interrupted",
+            f"Recovered {len(recovered_ids)} interrupted automation event(s).",
+            extra_fields={"recovered_count": len(recovered_ids)},
+        )
     return recovered_ids
 
 

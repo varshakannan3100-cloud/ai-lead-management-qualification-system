@@ -16,8 +16,11 @@ def resolve_env_file_path() -> str:
     explicit = os.environ.get("APP_ENV_FILE")
     if explicit:
         return explicit
-    if _EXTERNAL_DEFAULT_ENV.is_file():
-        return str(_EXTERNAL_DEFAULT_ENV)
+    try:
+        if _EXTERNAL_DEFAULT_ENV.is_file():
+            return str(_EXTERNAL_DEFAULT_ENV)
+    except OSError:
+        pass
     return ".env"
 
 
@@ -210,6 +213,22 @@ class Settings(BaseSettings):
     EXTERNAL_CONTACT_ALLOWED_RECIPIENTS: str = Field(
         default="",
         description="Comma-separated allowlist for future test recipient verification.",
+    )
+
+    # Structured logging & readiness configuration (Step 9)
+    LOG_LEVEL: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = Field(
+        default="INFO",
+        description="Minimum log level emitted by application loggers.",
+    )
+    LOG_FORMAT: Literal["console", "json"] = Field(
+        default="console",
+        description="Log output format: readable 'console' for local dev or structured 'json'.",
+    )
+    READINESS_CHECK_TIMEOUT_SECONDS: float = Field(
+        default=2.0,
+        ge=0.2,
+        le=10.0,
+        description="Bounded timeout in seconds for each /ready dependency check.",
     )
 
     model_config = SettingsConfigDict(

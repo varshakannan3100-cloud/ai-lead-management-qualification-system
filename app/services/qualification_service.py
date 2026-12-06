@@ -1,12 +1,14 @@
 """Orchestration service for AI lead analysis, deterministic reconciliation, and persistence."""
 
 from datetime import datetime, timezone
+import logging
 from uuid import UUID, uuid4
 
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
+from app.core.logging import bind_correlation_context, log_event
 from app.core.prompts.lead_qualification import (
     PROMPT_VERSION,
     LeadInferenceInput,
@@ -23,6 +25,8 @@ from app.schemas.qualification import (
 from app.services.deterministic_extractor import extract_deterministic_facts
 from app.services.ollama_client import OllamaClient
 from app.services.semantic_validator import reconcile_and_validate_analysis
+
+logger = logging.getLogger("app.services.qualification")
 
 
 def _snapshot_from_lead(lead: Lead) -> tuple[LeadInferenceInput, str]:
@@ -86,6 +90,16 @@ def qualify_lead(
             return None
         snapshot, analyzed_fingerprint = _snapshot_from_lead(lead)
 
+    bind_correlation_context(lead_id=lead_id)
+    log_event(
+        logger,
+        logging.INFO,
+        "qualification.started",
+        "Starting AI lead qualification.",
+        lead_id=lead_id,
+        extra_fields={"model": ollama_client.model, "prompt_version": PROMPT_VERSION},
+    )
+
     analyzed_facts = _facts_from_snapshot(snapshot)
     system_prompt, user_prompt = build_lead_qualification_messages(snapshot)
     raw_llm_analysis = ollama_client.generate_structured_analysis(
@@ -124,6 +138,20 @@ def qualify_lead(
             db.rollback()
             raise
         db.refresh(record)
+        bind_correlation_context(lead_id=lead_id, analysis_id=record.id)
+        log_event(
+            logger,
+            logging.WARNING if record.requires_human_review else logging.INFO,
+            "qualification.completed",
+            "AI lead qualification persisted.",
+            lead_id=lead_id,
+            analysis_id=record.id,
+            extra_fields={
+                "model": record.model_name,
+                "prompt_version": record.prompt_version,
+                "requires_human_review": record.requires_human_review,
+            },
+        )
         return _to_analysis_response(
             record,
             verified_facts=current_facts,
@@ -136,6 +164,7 @@ def get_latest_lead_analysis(
     lead_id: UUID,
 ) -> tuple[bool, LeadAnalysisResponse | None]:
     """Return `(lead_exists, latest_analysis)` without invoking LLM inference."""
+    bind_correlation_context(lead_id=lead_id)
     lead = db.get(Lead, lead_id)
     if lead is None:
         return False, None
@@ -149,6 +178,8 @@ def get_latest_lead_analysis(
     latest = db.execute(stmt).scalar_one_or_none()
     if latest is None:
         return True, None
+
+    bind_correlation_context(analysis_id=latest.id)
 
     current_snapshot, current_fingerprint = _snapshot_from_lead(lead)
     current_facts = _facts_from_snapshot(current_snapshot)

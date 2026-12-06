@@ -208,7 +208,10 @@ class TestLeadManagementAPI(unittest.TestCase):
 
         status_missing, missing_body = _call_api("GET", f"/api/v1/leads/{uuid4()}")
         self.assertEqual(status_missing, 404)
-        self.assertEqual(missing_body, {"detail": "Lead not found."})
+        self.assertEqual(missing_body["detail"], "Lead not found.")
+        self.assertEqual(missing_body["error"]["code"], "LEAD_NOT_FOUND")
+        self.assertEqual(missing_body["error"]["message"], "Lead not found.")
+        self.assertTrue(missing_body["error"]["request_id"])
 
         status_invalid, _ = _call_api("GET", "/api/v1/leads/not-a-valid-uuid")
         self.assertEqual(status_invalid, 422)

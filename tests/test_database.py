@@ -289,9 +289,12 @@ class TestPostgresPersistence(unittest.TestCase):
 
         self.assertEqual(status_code, 500)
         self.assertEqual(
-            body,
-            {"detail": "Failed to save lead. Please try again later."},
+            body["detail"],
+            "Failed to save lead. Please try again later.",
         )
+        self.assertEqual(body["error"]["code"], "DATABASE_ERROR")
+        self.assertEqual(body["error"]["message"], "Failed to save lead. Please try again later.")
+        self.assertTrue(body["error"]["request_id"])
         failing_session.rollback.assert_called_once()
         self.assertNotIn("secret_pw", json.dumps(body))
         self.assertNotIn("INSERT INTO", json.dumps(body))

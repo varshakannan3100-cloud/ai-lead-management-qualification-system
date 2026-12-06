@@ -1,16 +1,21 @@
 """Automation orchestration, protected authorization, and n8n callback endpoints."""
 
 import hmac
-import logging
 import time
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Body, Depends, Header, HTTPException, Query, Response, status
+from fastapi import APIRouter, Body, Depends, Header, Query, Response, status
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import Settings, get_settings
+from app.core.exceptions import (
+    AppError,
+    AutomationAuthorizationError,
+    DatabaseTransactionError,
+    ResourceNotFoundError,
+)
 from app.db.session import get_db, get_session_factory
 from app.schemas.automation import (
     AutomationAuthorizationResponse,
@@ -21,8 +26,6 @@ from app.schemas.automation import (
     LeadAutomationHistoryResponse,
 )
 from app.services.automation_service import (
-    AutomationPrerequisiteError,
-    AutomationStateError,
     authorize_event_execution,
     create_automation_event,
     dispatch_automation_event,
@@ -34,18 +37,12 @@ from app.services.automation_service import (
 )
 from app.services.n8n_client import N8nWebhookClient, get_n8n_client
 
-logger = logging.getLogger("app.api.v1.automation")
-
 router = APIRouter(tags=["Automation"])
 
 
-def _db_error(action: str, exc: SQLAlchemyError) -> HTTPException:
-    """Log sanitized DB failure details and return opaque HTTP 500."""
-    logger.error("Database failure while %s (%s).", action, type(exc).__name__)
-    return HTTPException(
-        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-        detail=f"Failed to {action}. Please try again later.",
-    )
+def _db_error(action: str, _exc: SQLAlchemyError) -> DatabaseTransactionError:
+    """Return a sanitized DatabaseTransactionError handled centrally."""
+    return DatabaseTransactionError(f"Failed to {action}. Please try again later.")
 
 
 def verify_automation_auth(
@@ -56,38 +53,39 @@ def verify_automation_auth(
     """Authenticate internal/n8n requests with constant-time secret and replay checks."""
     expected_secret = settings.N8N_CALLBACK_SECRET
     if not expected_secret:
-        raise HTTPException(
+        raise AppError(
+            "Automation callback authentication is not configured.",
+            code="AUTOMATION_AUTH_UNCONFIGURED",
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Automation callback authentication is not configured.",
         )
 
     if not x_automation_secret or not hmac.compare_digest(
         x_automation_secret, expected_secret
     ):
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid automation authentication credentials.",
+        raise AutomationAuthorizationError(
+            "Invalid automation authentication credentials.",
+            code="AUTOMATION_AUTH_INVALID",
         )
 
     if not x_automation_timestamp:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Missing automation timestamp header.",
+        raise AutomationAuthorizationError(
+            "Missing automation timestamp header.",
+            code="AUTOMATION_TIMESTAMP_MISSING",
         )
 
     try:
         ts_value = int(x_automation_timestamp.strip())
     except ValueError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Malformed automation timestamp header.",
+        raise AutomationAuthorizationError(
+            "Malformed automation timestamp header.",
+            code="AUTOMATION_TIMESTAMP_MALFORMED",
         ) from exc
 
     now_epoch = int(time.time())
     if abs(now_epoch - ts_value) > settings.AUTOMATION_REPLAY_WINDOW_SECONDS:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Expired or skewed automation timestamp.",
+        raise AutomationAuthorizationError(
+            "Expired or skewed automation timestamp.",
+            code="AUTOMATION_TIMESTAMP_EXPIRED",
         )
 
 
@@ -114,19 +112,11 @@ def trigger_lead_automation(
     try:
         with session_factory() as db:
             created_tuple = create_automation_event(db=db, lead_id=lead_id, settings=settings)
-    except AutomationPrerequisiteError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=str(exc),
-        ) from exc
     except SQLAlchemyError as exc:
         raise _db_error("create automation event", exc) from exc
 
     if created_tuple is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Lead not found.",
-        )
+        raise ResourceNotFoundError("Lead not found.", code="LEAD_NOT_FOUND")
 
     event, was_created = created_tuple
     if not was_created:
@@ -165,10 +155,7 @@ def get_lead_automation_history(
         raise _db_error("retrieve lead automation history", exc) from exc
 
     if not lead_exists:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Lead not found.",
-        )
+        raise ResourceNotFoundError("Lead not found.", code="LEAD_NOT_FOUND")
 
     items = [to_event_response(item) for item in events]
     return LeadAutomationHistoryResponse(lead_id=lead_id, items=items, total=len(items))
@@ -191,9 +178,8 @@ def get_automation_event_endpoint(
         raise _db_error("retrieve automation event", exc) from exc
 
     if event is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Automation event not found.",
+        raise ResourceNotFoundError(
+            "Automation event not found.", code="AUTOMATION_EVENT_NOT_FOUND"
         )
 
     return to_event_response(event)
@@ -218,9 +204,8 @@ def authorize_automation_event_endpoint(
         raise _db_error("authorize automation event", exc) from exc
 
     if decision is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Automation event not found.",
+        raise ResourceNotFoundError(
+            "Automation event not found.", code="AUTOMATION_EVENT_NOT_FOUND"
         )
 
     return decision
@@ -241,18 +226,12 @@ def automation_callback_endpoint(
     """Record execution outcome reported back by n8n."""
     try:
         event = handle_execution_callback(db=db, event_id=event_id, callback=payload)
-    except AutomationStateError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=str(exc),
-        ) from exc
     except SQLAlchemyError as exc:
         raise _db_error("record automation callback", exc) from exc
 
     if event is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Automation event not found.",
+        raise ResourceNotFoundError(
+            "Automation event not found.", code="AUTOMATION_EVENT_NOT_FOUND"
         )
 
     return to_event_response(event)
@@ -283,9 +262,8 @@ def dispatch_single_event_endpoint(
         raise _db_error("dispatch automation event", exc) from exc
 
     if event is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Automation event not found.",
+        raise ResourceNotFoundError(
+            "Automation event not found.", code="AUTOMATION_EVENT_NOT_FOUND"
         )
 
     return to_event_response(event)

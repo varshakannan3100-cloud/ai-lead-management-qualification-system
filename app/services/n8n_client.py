@@ -11,12 +11,18 @@ from typing import Any
 import httpx
 
 from app.core.config import Settings, get_settings
+from app.core.exceptions import N8nConfigurationError
+from app.core.logging import get_request_id
 
 logger = logging.getLogger("app.services.n8n_client")
 
-
-class N8nConfigurationError(Exception):
-    """Raised when n8n webhook URL or authentication secret is not configured."""
+__all__ = [
+    "N8nConfigurationError",
+    "N8nDispatchResult",
+    "N8nWebhookClient",
+    "get_n8n_client",
+    "sign_webhook_payload",
+]
 
 
 @dataclass(frozen=True)
@@ -95,6 +101,9 @@ class N8nWebhookClient:
             "X-Automation-Signature": signature,
             "X-Idempotency-Key": idempotency_key,
         }
+        req_id = get_request_id()
+        if req_id:
+            headers["X-Request-ID"] = req_id
 
         try:
             with self._new_http_client() as client:

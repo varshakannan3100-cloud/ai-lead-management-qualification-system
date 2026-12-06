@@ -8,30 +8,28 @@ import httpx
 from pydantic import BaseModel, ValidationError
 
 from app.core.config import Settings, get_settings
+from app.core.exceptions import (
+    OllamaError,
+    OllamaInvalidResponseError,
+    OllamaModelNotFoundError,
+    OllamaTimeoutError,
+    OllamaUnavailableError,
+)
+from app.core.logging import get_request_id, log_event
 
 logger = logging.getLogger("app.services.ollama_client")
 
 T = TypeVar("T", bound=BaseModel)
 
-
-class OllamaError(Exception):
-    """Base exception for Ollama client failures."""
-
-
-class OllamaUnavailableError(OllamaError):
-    """Raised when the Ollama HTTP server cannot be reached."""
-
-
-class OllamaModelNotFoundError(OllamaError):
-    """Raised when the configured model is not available in Ollama."""
-
-
-class OllamaTimeoutError(OllamaError):
-    """Raised when Ollama inference exceeds the configured timeout."""
-
-
-class OllamaInvalidResponseError(OllamaError):
-    """Raised when Ollama returns malformed JSON or invalid structured output."""
+__all__ = [
+    "OllamaClient",
+    "OllamaError",
+    "OllamaInvalidResponseError",
+    "OllamaModelNotFoundError",
+    "OllamaTimeoutError",
+    "OllamaUnavailableError",
+    "get_ollama_client",
+]
 
 
 class OllamaClient:
@@ -69,9 +67,12 @@ class OllamaClient:
         )
 
     def _new_http_client(self) -> httpx.Client:
-        """Create a bounded HTTPX client with explicit timeouts."""
+        """Create a bounded HTTPX client with explicit timeouts and correlation header."""
+        req_id = get_request_id()
+        headers = {"X-Request-ID": req_id} if req_id else {}
         return httpx.Client(
             base_url=self.base_url,
+            headers=headers,
             timeout=httpx.Timeout(self.timeout_seconds, connect=5.0),
         )
 
@@ -173,11 +174,13 @@ class OllamaClient:
                     return response_model.model_validate(parsed_json)
                 except (ValueError, KeyError, TypeError, ValidationError) as exc:
                     last_parse_error = exc
-                    logger.warning(
-                        "Ollama structured output validation failed on attempt %d/%d (%s).",
-                        attempt,
-                        attempts,
-                        type(exc).__name__,
+                    log_event(
+                        logger,
+                        logging.WARNING,
+                        "ollama.inference.retry",
+                        f"Ollama structured output validation failed ({type(exc).__name__}).",
+                        attempt_number=attempt,
+                        extra_fields={"max_attempts": attempts, "model": self.model},
                     )
 
         raise OllamaInvalidResponseError(

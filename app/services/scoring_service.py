@@ -1,12 +1,20 @@
 """Database orchestration service for deterministic lead scoring."""
 
 from datetime import datetime, timezone
+import logging
 from uuid import UUID, uuid4
 
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from app.core.exceptions import (
+    MissingAnalysisError,
+    ScoringPrerequisiteError,
+    StaleAnalysisError,
+    UnsupportedAnalysisVersionError,
+)
+from app.core.logging import bind_correlation_context, log_event
 from app.core.prompts.lead_qualification import LeadInferenceInput, compute_lead_fingerprint
 from app.core.scoring_policy import ScoringPolicy, get_scoring_policy
 from app.db.models.lead import Lead
@@ -22,20 +30,16 @@ from app.services.scoring_engine import (
 )
 
 
-class ScoringPrerequisiteError(Exception):
-    """Base error raised when a lead lacks a valid, current AI analysis for scoring."""
+logger = logging.getLogger("app.services.scoring")
 
-
-class MissingAnalysisError(ScoringPrerequisiteError):
-    """Raised when no AI analysis exists yet for the lead."""
-
-
-class StaleAnalysisError(ScoringPrerequisiteError):
-    """Raised when the latest AI analysis is outdated relative to current lead data."""
-
-
-class UnsupportedAnalysisVersionError(ScoringPrerequisiteError):
-    """Raised when the latest AI analysis uses an unsupported historical prompt version."""
+__all__ = [
+    "MissingAnalysisError",
+    "ScoringPrerequisiteError",
+    "StaleAnalysisError",
+    "UnsupportedAnalysisVersionError",
+    "get_latest_lead_score",
+    "score_lead",
+]
 
 
 def _build_lead_input(lead: Lead) -> tuple[LeadScoringInput, str]:
@@ -88,12 +92,14 @@ def score_lead(
     if lead is None:
         return None
 
+    bind_correlation_context(lead_id=lead_id)
     lead_input, current_fingerprint = _build_lead_input(lead)
     latest_analysis = _get_latest_analysis_record(db, lead_id)
     if latest_analysis is None:
         raise MissingAnalysisError(
             "Lead has no AI analysis yet. Run POST /api/v1/leads/{lead_id}/qualify before scoring."
         )
+    bind_correlation_context(analysis_id=latest_analysis.id)
     if latest_analysis.input_fingerprint != current_fingerprint:
         raise StaleAnalysisError(
             "Latest AI analysis is stale because lead data changed. Re-run qualification before scoring."
@@ -146,6 +152,26 @@ def score_lead(
         db.rollback()
         raise
     db.refresh(record)
+    bind_correlation_context(
+        lead_id=lead_id,
+        analysis_id=latest_analysis.id,
+        score_id=record.id,
+    )
+    log_event(
+        logger,
+        logging.INFO,
+        "scoring.completed",
+        "Deterministic lead score persisted.",
+        lead_id=lead_id,
+        analysis_id=latest_analysis.id,
+        score_id=record.id,
+        extra_fields={
+            "score": record.score,
+            "classification": record.classification,
+            "automation_eligible": record.automation_eligible,
+            "requires_human_review": record.requires_human_review,
+        },
+    )
 
     return LeadScoreResponse(
         id=record.id,
@@ -175,6 +201,7 @@ def get_latest_lead_score(
 ) -> tuple[bool, LeadScoreResponse | None]:
     """Retrieve the latest persisted score with live freshness and eligibility checks."""
     active_policy = policy or get_scoring_policy()
+    bind_correlation_context(lead_id=lead_id)
 
     lead = db.get(Lead, lead_id)
     if lead is None:

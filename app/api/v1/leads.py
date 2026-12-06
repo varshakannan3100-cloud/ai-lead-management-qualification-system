@@ -1,15 +1,15 @@
 """Lead management and AI qualification endpoints (API v1)."""
 
-import logging
 import math
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, Query, status
 from pydantic import AfterValidator
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
+from app.core.exceptions import DatabaseTransactionError, ResourceNotFoundError
 from app.db.session import get_db, get_session_factory
 from app.schemas.lead import (
     LeadCreate,
@@ -30,20 +30,13 @@ from app.services.lead_service import (
 )
 from app.services.ollama_client import (
     OllamaClient,
-    OllamaInvalidResponseError,
-    OllamaModelNotFoundError,
-    OllamaTimeoutError,
-    OllamaUnavailableError,
     get_ollama_client,
 )
 from app.services.qualification_service import get_latest_lead_analysis, qualify_lead
 from app.services.scoring_service import (
-    ScoringPrerequisiteError,
     get_latest_lead_score,
     score_lead,
 )
-
-logger = logging.getLogger("app.api.v1.leads")
 
 router = APIRouter(prefix="/leads", tags=["Leads"])
 
@@ -61,13 +54,9 @@ def _normalize_query_text(value: str | None) -> str | None:
 NonBlankQueryStr = Annotated[str | None, AfterValidator(_normalize_query_text)]
 
 
-def _db_server_error(action: str, exc: SQLAlchemyError) -> HTTPException:
-    """Log sanitized DB failure details and return an opaque HTTP 500 error."""
-    logger.error("Database failure while %s (%s).", action, type(exc).__name__)
-    return HTTPException(
-        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-        detail=f"Failed to {action}. Please try again later.",
-    )
+def _db_server_error(action: str, _exc: SQLAlchemyError) -> DatabaseTransactionError:
+    """Return a sanitized DatabaseTransactionError handled centrally."""
+    return DatabaseTransactionError(f"Failed to {action}. Please try again later.")
 
 
 @router.post(
@@ -193,10 +182,7 @@ def get_lead(
         raise _db_server_error("retrieve lead", exc) from exc
 
     if lead is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Lead not found.",
-        )
+        raise ResourceNotFoundError("Lead not found.", code="LEAD_NOT_FOUND")
 
     return LeadResponse.model_validate(lead)
 
@@ -224,10 +210,7 @@ def patch_lead(
         raise _db_server_error("update lead", exc) from exc
 
     if lead is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Lead not found.",
-        )
+        raise ResourceNotFoundError("Lead not found.", code="LEAD_NOT_FOUND")
 
     return LeadResponse.model_validate(lead)
 
@@ -256,29 +239,11 @@ def qualify_lead_endpoint(
             session_factory=session_factory,
             ollama_client=ollama_client,
         )
-    except (OllamaUnavailableError, OllamaModelNotFoundError) as exc:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail=str(exc),
-        ) from exc
-    except OllamaTimeoutError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_504_GATEWAY_TIMEOUT,
-            detail=str(exc),
-        ) from exc
-    except OllamaInvalidResponseError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=str(exc),
-        ) from exc
     except SQLAlchemyError as exc:
         raise _db_server_error("persist lead analysis", exc) from exc
 
     if result is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Lead not found.",
-        )
+        raise ResourceNotFoundError("Lead not found.", code="LEAD_NOT_FOUND")
 
     return result
 
@@ -305,14 +270,11 @@ def get_lead_analysis_endpoint(
         raise _db_server_error("retrieve lead analysis", exc) from exc
 
     if not lead_exists:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Lead not found.",
-        )
+        raise ResourceNotFoundError("Lead not found.", code="LEAD_NOT_FOUND")
     if analysis is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="No AI analysis found for this lead.",
+        raise ResourceNotFoundError(
+            "No AI analysis found for this lead.",
+            code="ANALYSIS_NOT_FOUND",
         )
 
     return analysis
@@ -337,19 +299,11 @@ def score_lead_endpoint(
     """Compute and persist a deterministic qualification score for a lead."""
     try:
         result = score_lead(db=db, lead_id=lead_id)
-    except ScoringPrerequisiteError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=str(exc),
-        ) from exc
     except SQLAlchemyError as exc:
         raise _db_server_error("persist lead score", exc) from exc
 
     if result is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Lead not found.",
-        )
+        raise ResourceNotFoundError("Lead not found.", code="LEAD_NOT_FOUND")
 
     return result
 
@@ -376,14 +330,11 @@ def get_lead_score_endpoint(
         raise _db_server_error("retrieve lead score", exc) from exc
 
     if not lead_exists:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Lead not found.",
-        )
+        raise ResourceNotFoundError("Lead not found.", code="LEAD_NOT_FOUND")
     if score_result is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="No qualification score found for this lead.",
+        raise ResourceNotFoundError(
+            "No qualification score found for this lead.",
+            code="SCORE_NOT_FOUND",
         )
 
     return score_result
