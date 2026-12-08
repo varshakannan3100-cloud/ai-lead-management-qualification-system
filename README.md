@@ -24,7 +24,7 @@ A containerized, local-first backend and AI engineering system for ingesting, va
 - [Testing Strategy & Coverage](#testing-strategy--coverage)
 - [Verification & Representative Local Results](#verification--representative-local-results)
 - [Engineering Decisions & Known Limitations](#engineering-decisions--known-limitations)
-- [Portfolio, Demo & Interview Docs](#portfolio-demo--interview-docs)
+- [Technical Documentation & Demo](#technical-documentation--demo)
 
 ---
 
@@ -111,7 +111,7 @@ PROJECT 1/
 │   ├── schemas/                  # Strict Pydantic v2 contracts & state machine enums
 │   ├── services/                 # Pure scoring, extractor, semantic validator, Ollama/n8n clients, outbox
 │   └── main.py                   # App factory, /health, /ready, / root
-├── docs/                         # Architecture, API reference, decisions, deployment, demo, portfolio, interview Q&A
+├── docs/                         # Architecture, API reference, decisions, deployment, security, demo guide
 ├── tests/                        # 89 automated unit, concurrency, security & PostgreSQL integration tests
 ├── workflows/n8n/                # Exported n8n router workflow JSON & credential guide
 ├── .dockerignore
@@ -209,12 +209,10 @@ Latest verified suite run: **`89` tests passing (`0` failed, `0` skipped)** with
 
 ---
 
-## Portfolio, Demo & Interview Docs
+## Technical Documentation & Demo
 
 - Architecture Diagrams & DB Schema: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 - Complete 18-Endpoint Reference: [docs/API_REFERENCE.md](docs/API_REFERENCE.md)
 - Screenshot Checklist & 3–5 Min Video Script: [docs/DEMO_GUIDE.md](docs/DEMO_GUIDE.md)
-- Resume Bullets & Case Study: [docs/PORTFOLIO.md](docs/PORTFOLIO.md)
-- 28 Technical Interview Q&As: [docs/INTERVIEW_PREPARATION.md](docs/INTERVIEW_PREPARATION.md)
 
 *(No `LICENSE` file is attached to this repository yet; add an open-source or proprietary license prior to public distribution.)*
